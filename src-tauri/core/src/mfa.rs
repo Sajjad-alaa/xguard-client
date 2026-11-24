@@ -10,7 +10,8 @@ use xguard_client_proto::xguard::{
         mfa_flow_start_response,
         mfa_flow_step_finish_request::Submission as MfaFlowFinishSubmission, mfa_step_result,
         mfa_step_started, ClientMfaFinishRequest, ClientMfaFinishResponse, ClientMfaStartRequest,
-        ClientMfaStartResponse, DevicePostureFacts, MfaAdvanced, MfaCodeCredential, MfaCompleted, MfaFido2Assertion,
+        ClientMfaStartResponse, DevicePostureFacts, HardwareKeySignature, MfaAdvanced,
+        MfaCodeCredential, MfaCompleted, MfaFido2Assertion,
         MfaFlowRemoteRejected, MfaFlowStartRequest, MfaFlowStartResponse, MfaFlowStepFinishRequest,
         MfaFlowStepFinishResponse, MfaFlowStepStartRequest, MfaFlowStepStartResponse, MfaMethod,
         MfaRemoteRejectionReason, MfaStartRejectionReason, MfaStepRejection, MfaStepResult,
@@ -91,6 +92,8 @@ pub struct MfaStartRequest {
     pub selected_methods: Vec<MfaMethod>,
     /// Device posture facts, sent when the location has posture policies.
     pub posture: Option<DevicePostureFacts>,
+    /// Hardware-bound device key signature, sent when a device key is available.
+    pub hardware_signature: Option<HardwareKeySignature>,
 }
 
 #[derive(Debug)]
@@ -342,6 +345,7 @@ pub async fn mfa_start(
                 pubkey: request.pubkey,
                 method: first_method as i32,
                 posture: request.posture,
+                hardware_signature: request.hardware_signature,
             };
             client.post(url).json(&request)
         }
@@ -351,6 +355,7 @@ pub async fn mfa_start(
                 pubkey: request.pubkey,
                 selected_methods: selected_methods.clone(),
                 posture: request.posture,
+                hardware_signature: request.hardware_signature,
             };
             client.post(url).json(&request)
         }

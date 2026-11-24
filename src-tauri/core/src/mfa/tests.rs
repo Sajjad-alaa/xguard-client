@@ -78,6 +78,7 @@ fn start_request() -> MfaStartRequest {
         pubkey: "pk".into(),
         selected_methods: vec![MfaMethod::Totp],
         posture: None,
+        hardware_signature: None,
     }
 }
 

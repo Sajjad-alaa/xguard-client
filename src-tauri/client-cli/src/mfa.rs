@@ -381,6 +381,32 @@ async fn start_session(
     } else {
         None
     };
+    let _ = xguard_core::posture::hwkey::register::ensure_registered(
+        pool,
+        instance,
+        &wireguard_keys.pubkey,
+        &xguard_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+    )
+    .await;
+    let digest = posture
+        .as_ref()
+        .map(xguard_core::posture::monitor::facts_digest)
+        .unwrap_or_default();
+    let hardware_signature = xguard_core::posture::hwkey::sign_timestamped(
+        &xguard_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+        &instance.uuid,
+        |timestamp, nonce| {
+            xguard_core::posture::hwkey::mfa_start_message(
+                location.network_id,
+                &wireguard_keys.pubkey,
+                timestamp,
+                nonce,
+                &digest,
+            )
+        },
+    )
+    .await
+    .ok();
     debug!("Starting MFA session for location {}", location.name);
     let contract = instance.mfa_contract;
     let start = mfa::mfa_start(
@@ -391,6 +417,7 @@ async fn start_session(
             pubkey: wireguard_keys.pubkey,
             selected_methods,
             posture,
+            hardware_signature,
         },
     )
     .await

@@ -14,8 +14,8 @@ use std::{net::IpAddr, sync::LazyLock, time::Duration};
 use chrono::Utc;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use xguard_client_proto::xguard::client_types::{
-    DevicePostureFacts, PostureConnectRequest, PostureConnectResponse, PostureOs,
-    PostureProbeConfig,
+    DevicePostureFacts, HardwareKeySignature, PostureConnectRequest, PostureConnectResponse,
+    PostureOs, PostureProbeConfig,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod collect;
+pub mod hwkey;
 pub mod monitor;
 pub mod parse;
 mod probe_collect;
@@ -306,12 +307,25 @@ pub async fn posture_connect(
     token: String,
     posture: DevicePostureFacts,
 ) -> Result<String, MfaError> {
+    posture_connect_signed(proxy_url, location_id, pubkey, token, posture, None).await
+}
+
+/// Sends a posture-only connect request with an optional hardware device signature.
+pub async fn posture_connect_signed(
+    proxy_url: &Url,
+    location_id: i64,
+    pubkey: String,
+    token: String,
+    posture: DevicePostureFacts,
+    hardware_signature: Option<HardwareKeySignature>,
+) -> Result<String, MfaError> {
     let url = posture_connect_url(proxy_url)?;
     let request = PostureConnectRequest {
         location_id,
         pubkey,
         token,
         posture: Some(posture),
+        hardware_signature,
     };
     let mut response = POSTURE_HTTP_CLIENT
         .post(url)
@@ -411,7 +425,33 @@ pub async fn authorize_location(
         .map_err(|err| other(format!("Invalid proxy URL: {err}")))?;
     info!("Checking device posture for location {}", location.name);
     let facts = collect_for_location(pool, location).await;
-    let key = posture_connect(&proxy_url, location.network_id, keys.pubkey, token, facts).await?;
+    let _ = hwkey::register::ensure_registered(
+        pool,
+        &instance,
+        &keys.pubkey,
+        &hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+    )
+    .await;
+    let digest = monitor::facts_digest(&facts);
+    let hardware_signature = hwkey::sign_timestamped(
+        &hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+        &instance.uuid,
+        |timestamp, nonce| {
+            hwkey::connect_message(location.network_id, &keys.pubkey, timestamp, nonce, &digest)
+        },
+    )
+    .await
+    .map_err(|err| warn!("Posture connect hardware signature skipped: {err}"))
+    .ok();
+    let key = posture_connect_signed(
+        &proxy_url,
+        location.network_id,
+        keys.pubkey,
+        token,
+        facts,
+        hardware_signature,
+    )
+    .await?;
     Ok(Some(key).filter(|key| !key.is_empty()))
 }
 
@@ -594,5 +634,41 @@ mod tests {
             matches!(err, MfaError::ProxyError { status: 307, .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn posture_connect_signed_sends_hardware_signature() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/posture/connect"))
+            .and(body_partial_json(json!({
+                "location_id": 4,
+                "pubkey": "pk",
+                "token": "tok",
+                "hardware_signature": {
+                    "key_fingerprint": "f".repeat(64),
+                    "timestamp": 1_790_000_000,
+                    "nonce": "nonce-1",
+                    "signature": "sig-b64",
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "preshared_key": "psk-signed"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let url = Url::parse(&server.uri()).unwrap();
+        let sig = HardwareKeySignature {
+            key_fingerprint: "f".repeat(64),
+            timestamp: 1_790_000_000,
+            nonce: "nonce-1".into(),
+            signature: "sig-b64".into(),
+        };
+        let psk = posture_connect_signed(&url, 4, "pk".into(), "tok".into(), facts(), Some(sig))
+            .await
+            .unwrap();
+        assert_eq!(psk, "psk-signed");
     }
 }

@@ -518,3 +518,61 @@ fn digest_detects_enterprise_probe_changes() {
     root_present.trusted_roots_present = vec!["ab".repeat(32)];
     assert_ne!(facts_digest(&base), facts_digest(&root_present));
 }
+
+#[tokio::test]
+async fn run_monitor_with_signer_signs_reports() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+
+    use super::super::hwkey::{HwKeySigner, PlatformHwKeyStore, report_message};
+
+    let dir = tempfile::tempdir().unwrap();
+    let signer = Arc::new(PlatformHwKeyStore::open_in(dir.path().to_path_buf()));
+    let nonce = "a".repeat(64);
+    let (server, requests) = edge(vec![
+        ok(challenge(&nonce, 0)),
+        ok(json!({
+            "status": PostureReportStatus::Compliant as i32,
+            "failed_checks": [],
+            "action": 1,
+            "digest": "d".repeat(64),
+            "next": null,
+            "session_ended": true,
+            "quarantined": false,
+        })),
+    ])
+    .await;
+
+    let tgt = target(&server);
+    let key = signer.get_key(&tgt.instance_id).await.unwrap();
+    let (tx, _rx) = watch::channel(PostureMonitorStatus::default());
+    let facts = FakeFacts::new();
+    let expected_digest = facts_digest(&facts.0.lock().unwrap());
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_monitor_with_signer(
+            tgt.clone(),
+            facts,
+            tx,
+            CancellationToken::new(),
+            options(),
+            Some(signer),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let (ep, body) = &seen[1];
+    assert_eq!(ep, "/api/v1/posture/report");
+    let fp = body["hardware_key_fingerprint"].as_str().unwrap();
+    let sig_b64 = body["hardware_key_signature"].as_str().unwrap();
+    assert_eq!(fp, key.fingerprint);
+    let sig_der = BASE64.decode(sig_b64).unwrap();
+    let msg = report_message(tgt.location_id, &tgt.pubkey, &nonce, 1, &expected_digest);
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..])
+        .verify(&msg, &sig_der)
+        .expect("signed report must verify");
+}
