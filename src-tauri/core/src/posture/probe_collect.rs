@@ -7,12 +7,14 @@
 //! command line. Only matches are reported.
 
 use xguard_client_proto::xguard::client_types::{
-    PostureEdrAgent, PostureProbeConfig, PostureProcessMatch,
+    PostureCustomCheckResult, PostureEdrAgent, PostureProbeConfig, PostureProcessMatch,
+    PostureWindowsAvStatus,
 };
 
 #[allow(unused_imports)]
 use super::{
     collect::{run, run_capped},
+    custom_checks,
     probe_parse::{self, AGENTS, AgentIdentity, RunningProcess},
 };
 
@@ -30,6 +32,10 @@ pub(crate) struct EnterpriseFacts {
     pub debugger_attached: Option<bool>,
     pub ip_forwarding_enabled: Option<bool>,
     pub domain_name: Option<String>,
+    pub custom_check_results: Vec<PostureCustomCheckResult>,
+    pub windows_av_products: Vec<PostureWindowsAvStatus>,
+    pub catalog_version: Option<String>,
+    pub av_signature_age_days: Option<u32>,
 }
 
 impl EnterpriseFacts {
@@ -372,6 +378,18 @@ pub(crate) async fn enterprise_facts(
             })
         }
     };
+    for product in &probes.catalog_products {
+        if !facts.edr_agents.iter().any(|a| a.id == product.id) {
+            if let Some(agent) =
+                custom_checks::collect_catalog_agent(product, running.as_deref(), None, None).await
+            {
+                facts.edr_agents.push(agent);
+            }
+        }
+    }
+    facts.custom_check_results =
+        custom_checks::evaluate_custom_checks(&probes.custom_checks, running.as_deref(), None)
+            .await;
     facts
 }
 
@@ -481,6 +499,18 @@ pub(crate) async fn enterprise_facts(
         .and_then(probe_parse::sysctl_forwarding);
     facts.domain_name = ad.as_deref().and_then(probe_parse::dsconfigad_domain);
     facts.debugger_attached = self_traced();
+    for product in &probes.catalog_products {
+        if !facts.edr_agents.iter().any(|a| a.id == product.id) {
+            if let Some(agent) =
+                custom_checks::collect_catalog_agent(product, running.as_deref(), None, None).await
+            {
+                facts.edr_agents.push(agent);
+            }
+        }
+    }
+    facts.custom_check_results =
+        custom_checks::evaluate_custom_checks(&probes.custom_checks, running.as_deref(), None)
+            .await;
     facts
 }
 
@@ -527,6 +557,35 @@ pub(crate) async fn enterprise_facts(
     facts.ip_forwarding_enabled = probe_parse::windows_ip_forwarding(&report);
     facts.domain_name = report.domain_name.clone();
     facts.debugger_attached = self_traced();
+    let win_inv = windows_report.map(custom_checks::parse_windows_inventory);
+    let win_procs = report
+        .processes_checked
+        .then_some(report.processes.as_slice());
+    let win_svcs = (!report.services.is_empty()).then_some(report.services.as_slice());
+    for product in &probes.catalog_products {
+        if !facts.edr_agents.iter().any(|a| a.id == product.id) {
+            if let Some(agent) = custom_checks::collect_catalog_agent(
+                product,
+                win_procs,
+                win_inv.as_ref(),
+                win_svcs,
+            )
+            .await
+            {
+                facts.edr_agents.push(agent);
+            }
+        }
+    }
+    if probes.collect_windows_av_status {
+        if let Some(raw) = windows_report {
+            let (av_products, sig_age) = custom_checks::parse_windows_av_status(raw);
+            facts.windows_av_products = av_products;
+            facts.av_signature_age_days = sig_age;
+        }
+    }
+    facts.custom_check_results =
+        custom_checks::evaluate_custom_checks(&probes.custom_checks, win_procs, windows_report)
+            .await;
     facts
 }
 

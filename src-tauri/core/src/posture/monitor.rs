@@ -110,6 +110,8 @@ impl MonitorTarget {
         }
         if self.probes.forbidden_processes.len() > 512
             || self.probes.trusted_root_sha256.len() > 512
+            || self.probes.custom_checks.len() > 200
+            || self.probes.catalog_products.len() > 128
             || self
                 .probes
                 .forbidden_processes
@@ -136,7 +138,7 @@ pub trait FactsSource: Send + Sync {
 /// The device's real facts, shared by monitors with the same probe config for [`FACTS_CACHE_TTL`].
 pub struct SystemFacts;
 
-type FactsCacheKey = (Vec<String>, Vec<String>);
+type FactsCacheKey = Vec<u8>;
 type FactsCache = HashMap<FactsCacheKey, (Instant, DevicePostureFacts)>;
 
 static FACTS_CACHE: LazyLock<tokio::sync::Mutex<FactsCache>> =
@@ -150,10 +152,7 @@ where
     Fut: Future<Output = DevicePostureFacts>,
 {
     let probes = probe_store::sanitize(&probes);
-    let key = (
-        probes.forbidden_processes.clone(),
-        probes.trusted_root_sha256.clone(),
-    );
+    let key = probes.encode_to_vec();
     // Held while collecting, so monitors with identical probe inputs scan once.
     let mut cache = FACTS_CACHE.lock().await;
     if let Some((at, facts)) = cache.get(&key) {
@@ -306,7 +305,7 @@ pub async fn run_monitor(
 
 /// Runs the continuous posture scan loop with an optional hardware key signer.
 pub async fn run_monitor_with_signer(
-    target: MonitorTarget,
+    mut target: MonitorTarget,
     facts: Arc<dyn FactsSource>,
     status: watch::Sender<PostureMonitorStatus>,
     cancel: CancellationToken,
@@ -351,6 +350,9 @@ pub async fn run_monitor_with_signer(
             return;
         }
         let current = if let Some(current) = challenge.take() {
+            if let Some(updated_probes) = current.probes.as_ref() {
+                target.probes = probe_store::sanitize(updated_probes);
+            }
             current
         } else {
             let request = PostureChallengeRequest {
@@ -362,6 +364,9 @@ pub async fn run_monitor_with_signer(
                 Ok(fresh) => {
                     refusals = 0;
                     sequence = sequence.max(fresh.last_sequence);
+                    if let Some(updated_probes) = fresh.probes.as_ref() {
+                        target.probes = probe_store::sanitize(updated_probes);
+                    }
                     fresh
                 }
                 Err(EdgeError::Unreachable(message)) => {

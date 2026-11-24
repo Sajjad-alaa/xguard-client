@@ -1109,6 +1109,7 @@ mod tests {
         oversized_probes.probes = Some(PostureProbeConfig {
             forbidden_processes: (0..513).map(|i| format!("p{i}")).collect(),
             trusted_root_sha256: vec![],
+            ..Default::default()
         });
         for request in [
             posture_request("http://edge.example.com"),
@@ -1334,6 +1335,7 @@ mod tests {
                     probes: Some(PostureProbeConfig {
                         forbidden_processes: vec!["NGROK".into()],
                         trusted_root_sha256: vec![],
+                        ..Default::default()
                     }),
                 },
                 &FakeFacts,

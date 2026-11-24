@@ -35,6 +35,21 @@ pub fn sanitize(config: &PostureProbeConfig) -> PostureProbeConfig {
         trusted_root_sha256: clean(&config.trusted_root_sha256, |hex| {
             hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
         }),
+        custom_checks: config
+            .custom_checks
+            .iter()
+            .filter(|c| !c.id.is_empty() && c.id.len() <= 64)
+            .take(100)
+            .cloned()
+            .collect(),
+        catalog_products: config
+            .catalog_products
+            .iter()
+            .filter(|p| !p.id.is_empty() && p.id.len() <= 64)
+            .take(64)
+            .cloned()
+            .collect(),
+        collect_windows_av_status: config.collect_windows_av_status,
     }
 }
 
@@ -115,6 +130,7 @@ mod tests {
                 "x".repeat(200),
             ],
             trusted_root_sha256: vec!["AB".repeat(32), "abc".into()],
+            ..Default::default()
         });
         assert_eq!(config.forbidden_processes, ["ngrok"]);
         assert_eq!(config.trusted_root_sha256, ["ab".repeat(32)]);
