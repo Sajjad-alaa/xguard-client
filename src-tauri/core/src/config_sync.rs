@@ -31,6 +31,7 @@ use crate::{
             Id,
             instance::Instance,
             location::{Location, LocationMfaMode},
+            wireguard_keys::WireguardKeys,
         },
     },
     error::Error,
@@ -489,7 +490,16 @@ pub async fn sync_instance(
             .map(|location| (location.id, location))
             .collect();
     transaction.commit().await?;
-    report.instance_name = instance.name;
+    report.instance_name = instance.name.clone();
+    if let Ok(Some(keys)) = WireguardKeys::find_by_instance_id(pool, instance_id).await {
+        let _ = crate::posture::hwkey::register::ensure_registered(
+            pool,
+            &instance,
+            &keys.pubkey,
+            &crate::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+        )
+        .await;
+    }
     match poll.revision {
         Some(revision) => {
             revisions().insert(instance_id, revision);

@@ -1992,11 +1992,45 @@ async fn mfa_start_request(
     } else {
         None
     };
+    let instance = Instance::find_by_id(&*DB_POOL, instance_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hardware_signature = if let Some(instance) = instance.as_ref() {
+        let _ = xguard_client_core::posture::hwkey::register::ensure_registered(
+            &DB_POOL,
+            instance,
+            &keys.pubkey,
+            &xguard_client_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+        )
+        .await;
+        let digest = posture
+            .as_ref()
+            .map(xguard_client_core::posture::monitor::facts_digest)
+            .unwrap_or_default();
+        xguard_client_core::posture::hwkey::sign_timestamped(
+            &xguard_client_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
+            &instance.uuid,
+            |timestamp, nonce| {
+                xguard_client_core::posture::hwkey::mfa_start_message(
+                    location.network_id,
+                    &keys.pubkey,
+                    timestamp,
+                    nonce,
+                    &digest,
+                )
+            },
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
     Ok(mfa::MfaStartRequest {
         location_id: location.network_id,
         pubkey: keys.pubkey,
         selected_methods: step_methods.to_vec(),
         posture,
+        hardware_signature,
     })
 }
 
@@ -3284,6 +3318,7 @@ mod tests {
             pubkey: "pk".into(),
             selected_methods: vec![method],
             posture: None,
+            hardware_signature: None,
         }
     }
 

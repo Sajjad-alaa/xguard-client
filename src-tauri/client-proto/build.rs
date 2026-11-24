@@ -8,6 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "PostureMonitorRequest",
             "PostureChallengeRequest",
             "PostureReportRequest",
+            "DeviceKeyChallengeRequest",
+            "DeviceKeyRegisterRequest",
         ])
         // Enable optional fields.
         .protoc_arg("--experimental_allow_proto3_optional")
@@ -90,6 +92,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .type_attribute(
             ".xguard.client_types.PostureReportResponse",
             "#[serde(default)]",
+        )
+        // Wave B hardware device identity: omit unset optional fields to keep legacy wire shapes.
+        .type_attribute(
+            ".xguard.client_types.HardwareKeySignature",
+            "#[serde(default)]",
+        )
+        .type_attribute(
+            ".xguard.client_types.HardwareKeyAttestation",
+            "#[serde(default)]",
+        )
+        .type_attribute(
+            ".xguard.client_types.DeviceKeyChallengeRequest",
+            "#[serde(default)]",
+        )
+        .type_attribute(
+            ".xguard.client_types.DeviceKeyChallengeResponse",
+            "#[serde(default)]",
+        )
+        .type_attribute(
+            ".xguard.client_types.DeviceKeyRegisterRequest",
+            "#[serde(default)]",
+        )
+        .type_attribute(
+            ".xguard.client_types.DeviceKeyRegisterResponse",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            ".xguard.client_types.PostureConnectRequest.hardware_signature",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.PostureReportRequest.hardware_key_signature",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.PostureReportRequest.hardware_key_fingerprint",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.MfaFlowStartRequest.hardware_signature",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.ClientMfaStartRequest.hardware_signature",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.DeviceKeyRegisterRequest.attestation",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".xguard.client_types.HardwareKeyAttestation.attestation_object_b64",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         )
         .compile_protos(
             &[

@@ -39,6 +39,7 @@ use xguard_client_proto::xguard::{
 
 use super::{
     MAX_POSTURE_RESPONSE_BYTES, POSTURE_HTTP_CLIENT, POSTURE_REQUEST_TIMEOUT, collect_with,
+    hwkey::{HwKeySigner, report_message},
     posture_endpoint, probe_store, read_limited,
 };
 use crate::{
@@ -300,6 +301,18 @@ pub async fn run_monitor(
     cancel: CancellationToken,
     options: MonitorOptions,
 ) {
+    run_monitor_with_signer(target, facts, status, cancel, options, None).await;
+}
+
+/// Runs the continuous posture scan loop with an optional hardware key signer.
+pub async fn run_monitor_with_signer(
+    target: MonitorTarget,
+    facts: Arc<dyn FactsSource>,
+    status: watch::Sender<PostureMonitorStatus>,
+    cancel: CancellationToken,
+    options: MonitorOptions,
+    signer: Option<Arc<dyn HwKeySigner>>,
+) {
     let update = |f: &dyn Fn(&mut PostureMonitorStatus)| status.send_modify(|s| f(s));
     let stop = |message: &str| {
         let message = message.to_owned();
@@ -418,6 +431,38 @@ pub async fn run_monitor(
             || last_local.as_deref() != Some(local.as_str())
             || last_full.is_none_or(|at| full_period.is_zero() || at.elapsed() >= full_period);
         sequence += 1;
+        let digest = if full {
+            String::new()
+        } else {
+            server_digest.clone().unwrap_or_default()
+        };
+        let (hardware_key_signature, hardware_key_fingerprint) = if let Some(signer) = signer.as_ref()
+        {
+            let effective_digest = if full {
+                local.as_str()
+            } else {
+                digest.as_str()
+            };
+            let payload = report_message(
+                target.location_id,
+                &target.pubkey,
+                &current.nonce,
+                sequence,
+                effective_digest,
+            );
+            match signer.sign(&target.instance_id, &payload).await {
+                Ok(sig) => (Some(sig.signature), Some(sig.fingerprint)),
+                Err(err) => {
+                    debug!(
+                        "Posture report hardware signature skipped for {}: {err}",
+                        target.location_name
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         let request = PostureReportRequest {
             location_id: target.location_id,
             pubkey: target.pubkey.clone(),
@@ -426,11 +471,9 @@ pub async fn run_monitor(
             sequence,
             client_version: PKG_VERSION.to_string(),
             facts: full.then(|| facts_now.clone()),
-            digest: if full {
-                String::new()
-            } else {
-                server_digest.clone().unwrap_or_default()
-            },
+            digest,
+            hardware_key_signature,
+            hardware_key_fingerprint,
         };
         send_now = false;
         retry = false;
@@ -537,6 +580,7 @@ pub struct Monitors {
     running: Mutex<HashMap<(String, i64), Running>>,
     facts: Arc<dyn FactsSource>,
     options: MonitorOptions,
+    signer: Option<Arc<dyn HwKeySigner>>,
 }
 
 impl Default for Monitors {
@@ -552,6 +596,21 @@ impl Monitors {
             running: Mutex::new(HashMap::new()),
             facts,
             options,
+            signer: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_signer(
+        facts: Arc<dyn FactsSource>,
+        options: MonitorOptions,
+        signer: Option<Arc<dyn HwKeySigner>>,
+    ) -> Self {
+        Self {
+            running: Mutex::new(HashMap::new()),
+            facts,
+            options,
+            signer,
         }
     }
 
@@ -578,12 +637,13 @@ impl Monitors {
             watch::channel(status_now(&target, PostureMonitorState::Starting));
         let cancel = CancellationToken::new();
         let interface_name = target.interface_name.clone();
-        let task = tokio::spawn(run_monitor(
+        let task = tokio::spawn(run_monitor_with_signer(
             target,
             Arc::clone(&self.facts),
             status_tx,
             cancel.clone(),
             self.options,
+            self.signer.as_ref().map(Arc::clone),
         ));
         running.insert(
             key,
@@ -668,7 +728,13 @@ pub mod app {
 
     /// On macOS the service does not manage tunnels, so the app runs the monitors itself.
     #[cfg(target_os = "macos")]
-    static LOCAL: LazyLock<Monitors> = LazyLock::new(Monitors::default);
+    static LOCAL: LazyLock<Monitors> = LazyLock::new(|| {
+        Monitors::new_with_signer(
+            Arc::new(super::SystemFacts),
+            super::MonitorOptions::default(),
+            Some(Arc::new(super::hwkey::PlatformHwKeyStore::open_user())),
+        )
+    });
 
     async fn target(
         pool: &DbPool,

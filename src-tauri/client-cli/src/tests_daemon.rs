@@ -126,6 +126,23 @@ impl DesktopDaemonService for MockDaemon {
         Ok(Response::new(ListPostureMonitorsResponse::default()))
     }
 
+    async fn get_hardware_key(
+        &self,
+        _req: Request<xguard_client_proto::xguard::client::v1::GetHardwareKeyRequest>,
+    ) -> Result<Response<xguard_client_proto::xguard::client::v1::HardwareKeyInfo>, Status> {
+        Err(Status::unimplemented("not mocked"))
+    }
+
+    async fn sign_with_hardware_key(
+        &self,
+        _req: Request<xguard_client_proto::xguard::client::v1::SignWithHardwareKeyRequest>,
+    ) -> Result<
+        Response<xguard_client_proto::xguard::client::v1::SignWithHardwareKeyResponse>,
+        Status,
+    > {
+        Err(Status::unimplemented("not mocked"))
+    }
+
     async fn verify_client_integrity(
         &self,
         _req: Request<()>,

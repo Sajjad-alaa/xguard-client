@@ -33,9 +33,10 @@ use xguard_client_proto::{
     conversions::normalize_allowed_ips,
     xguard::client::v1::{
         ClientIntegrityResponse, CreateInterfaceRequest, DeleteServiceLocationsRequest,
-        InterfaceData, ListInterfacesResponse, ListPostureMonitorsResponse, ManagedInterfaceData,
-        PostureMonitorRequest, ReadInterfaceDataRequest, RemoveInterfaceRequest,
-        SaveServiceLocationsRequest, StopPostureMonitorRequest,
+        GetHardwareKeyRequest, HardwareKeyInfo, InterfaceData, ListInterfacesResponse,
+        ListPostureMonitorsResponse, ManagedInterfaceData, PostureMonitorRequest,
+        ReadInterfaceDataRequest, RemoveInterfaceRequest, SaveServiceLocationsRequest,
+        SignWithHardwareKeyRequest, SignWithHardwareKeyResponse, StopPostureMonitorRequest,
         desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
     },
 };
@@ -56,8 +57,13 @@ use crate::service_locations::{
     wake_reconciler,
 };
 use url::Url;
-use xguard_client_core::posture::monitor::{FactsSource, MonitorOptions, MonitorTarget, Monitors};
-use xguard_client_proto::xguard::client_types::{DevicePostureFacts, PostureProbeConfig};
+use xguard_client_core::posture::{
+    hwkey::{HwKeyError, PlatformHwKeyStore},
+    monitor::{FactsSource, MonitorOptions, MonitorTarget, Monitors},
+};
+use xguard_client_proto::xguard::client_types::{
+    DevicePostureFacts, HardwareKeyAttestation, PostureProbeConfig,
+};
 
 use crate::{VERSION, config::Config};
 
@@ -153,20 +159,25 @@ pub(crate) struct DaemonService {
     service_locations: Option<Arc<tokio::sync::Mutex<ServiceLocationManager>>>,
     /// Continuous device posture: one scan loop per connected posture-checked location.
     posture: Arc<Monitors>,
+    /// Hardware-bound P-256 device identity store.
+    hwkey: Arc<PlatformHwKeyStore>,
 }
 
 impl Default for DaemonService {
     fn default() -> Self {
+        let hwkey = Arc::new(PlatformHwKeyStore::open_daemon());
         Self {
             wgapis: Arc::new(RwLock::new(HashMap::new())),
             stats_period: Duration::default(),
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
             service_locations: None,
-            posture: Arc::new(Monitors::new(
+            posture: Arc::new(Monitors::new_with_signer(
                 Arc::new(DaemonFacts),
                 MonitorOptions::default(),
+                Some(hwkey.clone()),
             )),
+            hwkey,
         }
     }
 }
@@ -174,16 +185,19 @@ impl Default for DaemonService {
 impl DaemonService {
     #[must_use]
     pub fn new(config: &Config) -> Self {
+        let hwkey = Arc::new(PlatformHwKeyStore::open_daemon());
         Self {
             wgapis: Arc::new(RwLock::new(HashMap::new())),
             stats_period: Duration::from_secs(config.stats_period),
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
             service_locations: None,
-            posture: Arc::new(Monitors::new(
+            posture: Arc::new(Monitors::new_with_signer(
                 Arc::new(DaemonFacts),
                 MonitorOptions::default(),
+                Some(hwkey.clone()),
             )),
+            hwkey,
         }
     }
 
@@ -776,6 +790,56 @@ impl DesktopDaemonService for DaemonService {
             monitors: self.posture.list(),
         }))
     }
+
+    async fn get_hardware_key(
+        &self,
+        request: tonic::Request<GetHardwareKeyRequest>,
+    ) -> Result<Response<HardwareKeyInfo>, Status> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        let instance_id = request.into_inner().instance_id;
+        let hwkey = Arc::clone(&self.hwkey);
+        let key = tokio::task::spawn_blocking(move || hwkey.get_key_sync(&instance_id))
+            .await
+            .map_err(|err| Status::internal(format!("hwkey worker failed: {err}")))?
+            .map_err(map_hwkey_status)?;
+        Ok(Response::new(HardwareKeyInfo {
+            public_key_spki_b64: BASE64.encode(&key.spki_der),
+            fingerprint: key.fingerprint,
+            backing: key.backing as i32,
+            attestation: key.attestation.map(|att| HardwareKeyAttestation {
+                format: att.format,
+                certificate_chain_b64: att.certificate_chain_b64,
+                attestation_object_b64: att.attestation_object_b64,
+            }),
+        }))
+    }
+
+    async fn sign_with_hardware_key(
+        &self,
+        request: tonic::Request<SignWithHardwareKeyRequest>,
+    ) -> Result<Response<SignWithHardwareKeyResponse>, Status> {
+        let req = request.into_inner();
+        let hwkey = Arc::clone(&self.hwkey);
+        let sig = tokio::task::spawn_blocking(move || {
+            hwkey.sign_sync(&req.instance_id, &req.payload)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("hwkey worker failed: {err}")))?
+        .map_err(map_hwkey_status)?;
+        Ok(Response::new(SignWithHardwareKeyResponse {
+            signature: sig.signature,
+            fingerprint: sig.fingerprint,
+        }))
+    }
+}
+
+fn map_hwkey_status(err: HwKeyError) -> Status {
+    match err {
+        HwKeyError::InvalidInstanceId | HwKeyError::DisallowedPayload => {
+            Status::invalid_argument(err.to_string())
+        }
+        other => Status::internal(other.to_string()),
+    }
 }
 
 /// Converts and validates a monitor request from the app. The token is never logged.
@@ -1063,5 +1127,43 @@ mod tests {
         assert!(validate_interface_name("XGS_test").is_err());
         assert!(validate_interface_name("too_long_ifname12").is_err());
         assert!(validate_interface_name("wg 0").is_err());
+    }
+
+    #[tokio::test]
+    async fn hardware_key_rpcs_sign_allowed_and_refuse_arbitrary_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService {
+            hwkey: Arc::new(PlatformHwKeyStore::open_in(dir.path().to_path_buf())),
+            ..DaemonService::default()
+        };
+        let info = service
+            .get_hardware_key(tonic::Request::new(GetHardwareKeyRequest {
+                instance_id: "inst-daemon-test".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(info.fingerprint.len(), 64);
+        assert!(!info.public_key_spki_b64.is_empty());
+
+        let sig = service
+            .sign_with_hardware_key(tonic::Request::new(SignWithHardwareKeyRequest {
+                instance_id: "inst-daemon-test".into(),
+                payload: b"xguard-posture-report-v1\n1\npk\nnonce\n1\ndig".to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(sig.fingerprint, info.fingerprint);
+        assert!(!sig.signature.is_empty());
+
+        let err = service
+            .sign_with_hardware_key(tonic::Request::new(SignWithHardwareKeyRequest {
+                instance_id: "inst-daemon-test".into(),
+                payload: b"evil-oracle-message\n".to_vec(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
     }
 }

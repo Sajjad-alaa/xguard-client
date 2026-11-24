@@ -8968,6 +8968,7 @@ dependencies = [
  "plist",
  "prost",
  "reqwest 0.13.5",
+ "ring",
  "rust-ini",
  "semver",
  "serde",
@@ -9015,6 +9016,7 @@ version = "2.3.2"
 dependencies = [
  "anyhow",
  "async-stream",
+ "base64 0.23.1",
  "clap",
  "futures-core",
  "nix",
