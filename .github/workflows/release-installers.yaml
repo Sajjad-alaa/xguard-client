@@ -181,16 +181,27 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # The deb and rpm also ship the background service and the dg CLI.
-      - name: Build the service and CLI
-        working-directory: src-tauri
-        run: cargo build --release -p xguard-client-service --bin xguard-service -p xguard-dg --bin dg
-
-      - name: Build the deb and rpm
+      # The deb and rpm also ship the background service and the dg CLI. The service embeds a
+      # SHA-256 manifest of the UI and CLI binaries (posture self-integrity), so those are built
+      # first, then the service, then the packages.
+      - name: Build the UI binary and the CLI
         working-directory: src-tauri
         run: |
           echo "{\"version\":\"${{ needs.prepare.outputs.version }}\"}" > release.conf.json
-          cargo tauri build --ignore-version-mismatches --bundles deb,rpm --config release.conf.json
+          cargo tauri build --ignore-version-mismatches --no-bundle --config release.conf.json
+          cargo build --release -p xguard-dg --bin dg
+
+      - name: Build the service with the client manifest
+        working-directory: src-tauri
+        run: |
+          scripts/client-manifest.sh target/release/client-manifest.txt \
+            target/release/xguard-client target/release/dg
+          XGUARD_CLIENT_MANIFEST="$PWD/target/release/client-manifest.txt" \
+            cargo build --release -p xguard-client-service --bin xguard-service
+
+      - name: Build the deb and rpm
+        working-directory: src-tauri
+        run: cargo tauri bundle --bundles deb,rpm --config release.conf.json
 
       - name: Name the packages
         shell: bash
@@ -264,15 +275,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # The MSI bundles target/release/xguard-service.exe (resources-windows/fragments/service.wxs).
-      - name: Build the service
-        working-directory: src-tauri
-        run: cargo build --release -p xguard-client-service --bin xguard-service
-
       # The upstream config signs every binary with a certificate this runner does not have:
       # drop the signing step and the certificate thumbprint. The MSI is not code-signed, so
       # Windows SmartScreen warns before installing it.
-      - name: Build the MSI (unsigned)
+      - name: Build the UI binary (unsigned)
         working-directory: src-tauri
         shell: bash
         run: |
@@ -283,7 +289,19 @@ jobs:
             "bundle": { "windows": { "certificateThumbprint": null } }
           }
           EOF
-          cargo tauri build --ignore-version-mismatches --bundles msi --config release.conf.json
+          cargo tauri build --ignore-version-mismatches --no-bundle --config release.conf.json
+
+      # The MSI bundles target/release/xguard-service.exe (resources-windows/fragments/service.wxs).
+      # It embeds the SHA-256 manifest of the UI binary built above (posture self-integrity).
+      - name: Build the service with the client manifest and the MSI
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          scripts/client-manifest.sh target/release/client-manifest.txt \
+            target/release/xguard-client.exe
+          XGUARD_CLIENT_MANIFEST="$PWD/target/release/client-manifest.txt" \
+            cargo build --release -p xguard-client-service --bin xguard-service
+          cargo tauri bundle --bundles msi --config release.conf.json
 
       - name: Name the installer
         shell: bash

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod daemon;
 pub mod error;
+pub mod integrity;
 pub mod service_locations;
 pub mod utils;
 

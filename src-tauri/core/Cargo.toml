@@ -28,6 +28,7 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
+sha2 = "0.10"
 sqlx.workspace = true
 strum.workspace = true
 struct-patch = "0.12"
@@ -48,6 +49,7 @@ wiremock.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"

@@ -68,6 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(default)]",
         )
         .type_attribute(".xguard.client_types.InstanceInfo", "#[serde(default)]")
+        // [XGuard] Posture probe inputs, stored as JSON by the client, and the probe facts.
+        .type_attribute(
+            ".xguard.client_types.PostureProbeConfig",
+            "#[serde(default)]",
+        )
+        .type_attribute(".xguard.client_types.PostureEdrAgent", "#[serde(default)]")
+        .type_attribute(
+            ".xguard.client_types.PostureProcessMatch",
+            "#[serde(default)]",
+        )
         .type_attribute(
             ".xguard.client_types.MfaCapabilities",
             "#[serde(default)]",

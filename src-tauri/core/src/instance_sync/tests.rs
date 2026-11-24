@@ -441,3 +441,86 @@ async fn test_policy_tightened_tracks_mfa_and_posture(pool: SqlitePool) {
     assert_eq!(summary.policy_tightened_ids, expected);
     assert!(!summary.policy_tightened_ids.contains(&id_map[&4]));
 }
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_posture_probe_inputs_follow_the_config(pool: SqlitePool) {
+    use crate::{posture::probe_store, proto::client_types::PostureProbeConfig};
+
+    let probes = PostureProbeConfig {
+        forbidden_processes: vec!["ngrok".into(), "chisel".into()],
+        trusted_root_sha256: vec!["AB".repeat(32)],
+    };
+    let mut with_probes = config(1, "office", "vpn.example.com:51820");
+    with_probes.posture_check_required = Some(true);
+    with_probes.posture_probes = Some(probes);
+    let mut instance = setup(&pool, Vec::new()).await;
+
+    // A new location stores its probe inputs, canonical.
+    apply(
+        &pool,
+        &mut instance,
+        response("office", vec![with_probes.clone()], Some("token-1")),
+    )
+    .await
+    .unwrap();
+    let location = locations(&pool, &instance).await.remove(0);
+    let stored = probe_store::load(&pool, location.id).await;
+    assert_eq!(stored.forbidden_processes, ["chisel", "ngrok"]);
+    assert_eq!(stored.trusted_root_sha256, ["ab".repeat(32)]);
+
+    // The location keeps its ID; the inputs are replaced when Core sends new ones.
+    let mut changed = with_probes.clone();
+    changed.posture_probes = Some(PostureProbeConfig {
+        forbidden_processes: vec!["anydesk".into()],
+        trusted_root_sha256: Vec::new(),
+    });
+    apply(
+        &pool,
+        &mut instance,
+        response("office", vec![changed], Some("token-1")),
+    )
+    .await
+    .unwrap();
+    let stored = probe_store::load(&pool, location.id).await;
+    assert_eq!(stored.forbidden_processes, ["anydesk"]);
+    assert!(stored.trusted_root_sha256.is_empty());
+
+    // No inputs any more: removed.
+    let mut cleared = with_probes;
+    cleared.posture_probes = None;
+    apply(
+        &pool,
+        &mut instance,
+        response("office", vec![cleared], Some("token-1")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        probe_store::load(&pool, location.id).await,
+        PostureProbeConfig::default()
+    );
+
+    // Removing the location removes its inputs (foreign key cascade).
+    probe_store::save(
+        &pool,
+        location.id,
+        Some(&PostureProbeConfig {
+            forbidden_processes: vec!["ngrok".into()],
+            trusted_root_sha256: Vec::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    apply(
+        &pool,
+        &mut instance,
+        response("office", Vec::new(), Some("token-1")),
+    )
+    .await
+    .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM location_posture_probes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

@@ -12,7 +12,9 @@ use crate::{
     database::models::{
         Id,
         instance::Instance,
-        location::{Location, LocationMfaMode, LocationMfaStep, infer_mfa_method, legacy_mfa_steps},
+        location::{
+            Location, LocationMfaMode, LocationMfaStep, infer_mfa_method, legacy_mfa_steps,
+        },
     },
     error::Error,
     into_location,
@@ -86,9 +88,16 @@ pub async fn apply_device_config(
             .collect();
 
     for config in response.configs {
+        let probes = config.posture_probes.clone();
         let incoming = into_location(config, instance.id);
         match existing.remove(&incoming.network_id) {
             Some(mut current) => {
+                crate::posture::probe_store::save_if_changed(
+                    &mut *conn,
+                    current.id,
+                    probes.as_ref(),
+                )
+                .await?;
                 let tunnel_changed = tunnel_settings_differ(&current, &incoming);
                 let tightened = policy_tightened(&current, &incoming);
                 if merge_location(&mut current, incoming) {
@@ -103,7 +112,8 @@ pub async fn apply_device_config(
                 }
             }
             None => {
-                incoming.save(&mut *conn).await?;
+                let saved = incoming.save(&mut *conn).await?;
+                crate::posture::probe_store::save(&mut *conn, saved.id, probes.as_ref()).await?;
                 summary.added += 1;
             }
         }
@@ -122,10 +132,7 @@ pub async fn apply_device_config(
     Ok(summary)
 }
 
-fn effective_mfa_steps(
-    mode: LocationMfaMode,
-    steps: &[LocationMfaStep],
-) -> Vec<LocationMfaStep> {
+fn effective_mfa_steps(mode: LocationMfaMode, steps: &[LocationMfaStep]) -> Vec<LocationMfaStep> {
     if steps.is_empty() {
         legacy_mfa_steps(mode)
     } else {

@@ -15,6 +15,7 @@ use chrono::Utc;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use xguard_client_proto::xguard::client_types::{
     DevicePostureFacts, PostureConnectRequest, PostureConnectResponse, PostureOs,
+    PostureProbeConfig,
 };
 
 use crate::{
@@ -29,10 +30,17 @@ use crate::{
 
 mod collect;
 pub mod parse;
+mod probe_collect;
+pub mod probe_parse;
+pub mod probe_store;
 
 /// The set of facts this client reports (`DevicePostureFacts.facts_revision`): 2 adds
-/// antivirus, directory membership and update age on macOS and Linux.
-pub const FACTS_REVISION: u32 = 2;
+/// antivirus, directory membership and update age on macOS and Linux; 3 adds the enterprise
+/// probes (EDR agents, watchlist, root CAs, MDM, self-integrity, debugger, IP forwarding,
+/// joined domain).
+pub const FACTS_REVISION: u32 = 3;
+/// Limit for asking the background service about the client's integrity.
+const INTEGRITY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for collecting all facts.
 pub const COLLECTION_TIMEOUT: Duration = Duration::from_secs(20);
 /// Edge error code of a posture refusal.
@@ -64,14 +72,71 @@ fn os_version_and_name() -> (Option<String>, Option<String>) {
     (version, name)
 }
 
-/// Collects posture facts about this device. Never fails: unknown facts stay unset.
+/// Asks the background service whether the XGuard binaries match the manifest embedded in it
+/// at build time, and whether a debugger is attached to it. `(None, None)` when the service
+/// cannot be asked (not running, older service, no service on this platform).
+async fn service_integrity() -> (Option<bool>, Option<bool>) {
+    let mut client = crate::connection::daemon_client::DAEMON_CLIENT.clone();
+    match tokio::time::timeout(INTEGRITY_TIMEOUT, client.verify_client_integrity(())).await {
+        Ok(Ok(response)) => {
+            let response = response.into_inner();
+            if !response.mismatched.is_empty() {
+                warn!(
+                    "XGuard client files do not match the release manifest: {}",
+                    response.mismatched.join(", ")
+                );
+            }
+            (response.binaries_intact, response.service_debugger_attached)
+        }
+        Ok(Err(status)) => {
+            debug!("The XGuard service could not check client integrity: {status}");
+            (None, None)
+        }
+        Err(_) => {
+            debug!("The XGuard service did not answer the integrity check in time");
+            (None, None)
+        }
+    }
+}
+
+/// Either debugger check says attached → attached; both clean → not attached.
+fn any_debugger(own: Option<bool>, service: Option<bool>) -> Option<bool> {
+    match (own, service) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Collects posture facts about this device for a location, with that location's probe inputs
+/// (watchlist, root CA thumbprints).
+pub async fn collect_for_location(pool: &DbPool, location: &Location<Id>) -> DevicePostureFacts {
+    let probes = probe_store::load(pool, location.id).await;
+    collect_with(&probes).await
+}
+
+/// Collects posture facts about this device without location-specific probe inputs.
 pub async fn collect() -> DevicePostureFacts {
-    let platform = tokio::time::timeout(COLLECTION_TIMEOUT, collect::platform_facts())
-        .await
-        .unwrap_or_else(|_| {
-            warn!("Collecting device posture timed out");
-            collect::PlatformFacts::default()
-        });
+    collect_with(&PostureProbeConfig::default()).await
+}
+
+/// Collects posture facts about this device. Never fails: unknown facts stay unset.
+pub async fn collect_with(probes: &PostureProbeConfig) -> DevicePostureFacts {
+    let work = async {
+        let platform = collect::platform_facts().await;
+        let (enterprise, (integrity, service_debugger)) = tokio::join!(
+            probe_collect::enterprise_facts(probes, platform.windows_report.as_deref()),
+            service_integrity(),
+        );
+        (platform, enterprise, integrity, service_debugger)
+    };
+    let (platform, enterprise, client_integrity_ok, service_debugger) =
+        tokio::time::timeout(COLLECTION_TIMEOUT, work)
+            .await
+            .unwrap_or_else(|_| {
+                warn!("Collecting device posture timed out");
+                Default::default()
+            });
     let (os_version, os_name) = tokio::task::spawn_blocking(os_version_and_name)
         .await
         .unwrap_or_default();
@@ -91,6 +156,20 @@ pub async fn collect() -> DevicePostureFacts {
         security_patch_date: None,
         collected_at: Utc::now().timestamp(),
         facts_revision: FACTS_REVISION,
+        edr_agents: enterprise.edr_agents,
+        process_watchlist_checked: enterprise.process_watchlist_checked,
+        process_watchlist_digest: enterprise.process_watchlist_digest,
+        forbidden_processes: enterprise.forbidden_processes,
+        trust_store_checked: enterprise.trust_store_checked,
+        trusted_roots_present: enterprise.trusted_roots_present,
+        mdm_enrolled: enterprise.mdm_enrolled,
+        mdm_server_host: enterprise.mdm_server_host,
+        client_integrity_ok,
+        debugger_attached: any_debugger(enterprise.debugger_attached, service_debugger),
+        ip_forwarding_enabled: enterprise.ip_forwarding_enabled,
+        domain_name: enterprise.domain_name,
+        developer_options_enabled: None,
+        adb_enabled: None,
     };
     debug!("Collected device posture: {facts:?}");
     facts
@@ -280,7 +359,7 @@ pub async fn authorize_location(
     let proxy_url = Url::parse(&instance.proxy_url)
         .map_err(|err| other(format!("Invalid proxy URL: {err}")))?;
     info!("Checking device posture for location {}", location.name);
-    let facts = collect().await;
+    let facts = collect_for_location(pool, location).await;
     let key = posture_connect(&proxy_url, location.network_id, keys.pubkey, token, facts).await?;
     Ok(Some(key).filter(|key| !key.is_empty()))
 }
@@ -310,7 +389,36 @@ mod tests {
             // `/proc` is readable, so the process-based facts are known (true or false).
             assert!(facts.antivirus_enabled.is_some());
             assert!(facts.domain_joined.is_some());
+            // Every Linux agent is reported, running or not.
+            assert_eq!(facts.edr_agents.len(), 6);
+            assert!(facts.ip_forwarding_enabled.is_some());
+            // Without a watchlist or root CAs nothing is compared or reported.
+            assert_eq!(facts.process_watchlist_checked, None);
+            assert_eq!(facts.trust_store_checked, None);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn collect_with_watchlist_and_roots_reports_matches_only() {
+        // This test process itself is on the watchlist, under its executable name.
+        let exe = std::env::current_exe().unwrap();
+        let own = probe_parse::canonical_process_name(exe.file_name().unwrap().to_str().unwrap());
+        let probes = PostureProbeConfig {
+            forbidden_processes: vec![own.clone(), "surely-not-running-xyz".into()],
+            trusted_root_sha256: vec!["00".repeat(32)],
+        };
+        let facts = collect_with(&probes).await;
+        assert_eq!(facts.process_watchlist_checked, Some(true));
+        assert_eq!(
+            facts.process_watchlist_digest.as_deref(),
+            Some(probe_parse::watchlist_digest(&probes.forbidden_processes).as_str())
+        );
+        assert!(!facts.forbidden_processes.is_empty());
+        assert!(facts.forbidden_processes.iter().all(|m| m.name == own));
+        // The distribution bundle is read; the made-up root is not in it.
+        assert_eq!(facts.trust_store_checked, Some(true));
+        assert!(facts.trusted_roots_present.is_empty());
     }
 
     fn facts() -> DevicePostureFacts {

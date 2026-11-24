@@ -548,12 +548,19 @@ pub async fn save_device_config(
         keys.pubkey, instance.name, instance.id
     );
     for dev_config in response.configs {
+        let probes = dev_config.posture_probes.clone();
         let new_location = into_location(dev_config, instance.id);
         debug!(
             "Saving location {} for instance {}({})",
             new_location.name, instance.name, instance.id
         );
         let new_location = new_location.save(&mut *transaction).await?;
+        xguard_client_core::posture::probe_store::save(
+            &mut *transaction,
+            new_location.id,
+            probes.as_ref(),
+        )
+        .await?;
         debug!(
             "Saved location {} for instance {}({})",
             new_location.name, instance.name, instance.id
@@ -1968,7 +1975,7 @@ async fn mfa_start_request(
         .map_err(|err| err.to_string())?;
     // Locations with posture policies check the device while MFA starts.
     let posture = if location.posture_check_required {
-        Some(xguard_client_core::posture::collect().await)
+        Some(xguard_client_core::posture::collect_for_location(&DB_POOL, &location).await)
     } else {
         None
     };

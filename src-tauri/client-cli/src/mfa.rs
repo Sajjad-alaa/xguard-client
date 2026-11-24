@@ -377,7 +377,7 @@ async fn start_session(
 
     // Locations with posture policies check the device while MFA starts.
     let posture = if location.posture_check_required {
-        Some(xguard_core::posture::collect().await)
+        Some(xguard_core::posture::collect_for_location(pool, location).await)
     } else {
         None
     };

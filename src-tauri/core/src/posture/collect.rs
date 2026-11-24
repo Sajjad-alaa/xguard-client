@@ -11,7 +11,7 @@ use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 /// Limit for one probe command.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest output read from a probe command.
 const MAX_OUTPUT: u64 = 64 * 1024;
 /// Most bytes read from the end of a package log.
@@ -23,22 +23,25 @@ const MAX_PROCESSES: usize = 65_536;
 
 /// Runs `program` with fixed `args` and returns stdout and stderr, or `None` on failure.
 #[allow(dead_code)]
-pub(crate) async fn run(program: &'static str, args: &'static [&'static str]) -> Option<String> {
+pub(crate) async fn run(program: &'static str, args: &[&'static str]) -> Option<String> {
     run_with_timeout(program, args, COMMAND_TIMEOUT).await
 }
 
 pub(crate) async fn run_with_timeout(
     program: impl AsRef<std::ffi::OsStr>,
-    args: &'static [&'static str],
+    args: &[&'static str],
     limit: Duration,
 ) -> Option<String> {
     run_capped(program, args, limit, MAX_OUTPUT).await
 }
 
 /// Like [`run_with_timeout`] with a different output cap, for list commands (`rpm -qa`).
+///
+/// Every argument is a `&'static str` written in this crate (an absolute path or a fixed
+/// option), never text from the network, the server or the user.
 pub(crate) async fn run_capped(
     program: impl AsRef<std::ffi::OsStr>,
-    args: &'static [&'static str],
+    args: &[&'static str],
     limit: Duration,
     max_output: u64,
 ) -> Option<String> {
@@ -106,6 +109,8 @@ pub(crate) struct PlatformFacts {
     pub domain_joined: Option<bool>,
     pub device_integrity: Option<bool>,
     pub security_update_age_days: Option<u32>,
+    /// The raw Windows probe report, which also carries the enterprise probe lines.
+    pub windows_report: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -356,6 +361,7 @@ pub(crate) async fn platform_facts() -> PlatformFacts {
             ldap.as_deref().and_then(parse::macos_ldap_bound),
         ),
         security_update_age_days: last_update.and_then(|then| parse::age_days(then, now)),
+        windows_report: None,
     }
 }
 
@@ -384,6 +390,36 @@ $pdesk = Get-ItemProperty 'HKCU:\Software\Policies\Microsoft\Windows\Control Pan
 "domain_joined=$((Get-CimInstance Win32_ComputerSystem).PartOfDomain)"
 $h = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
 if ($h) { "update_age_days=$([int]((Get-Date) - $h.InstalledOn).TotalDays)" }
+$cs = Get-CimInstance Win32_ComputerSystem
+if ($cs.PartOfDomain) { "domain_name=$($cs.Domain)" }
+foreach ($s in @('CSFalconService','SentinelAgent','Sense','WazuhSvc','osqueryd')) {
+  $svc = Get-CimInstance Win32_Service -Filter "Name='$s'"
+  if ($svc) {
+    $exe = "$($svc.PathName)"
+    if ($exe -match '^\s*"([^"]+)"') { $exe = $Matches[1] } elseif ($exe -match '^\s*(.+?\.exe)') { $exe = $Matches[1] }
+    $sig = Get-AuthenticodeSignature -LiteralPath $exe
+    "edr=$s|$($svc.State)|$($sig.Status)|$($sig.SignerCertificate.Subject)"
+  }
+}
+$procs = Get-CimInstance Win32_Process
+if ($procs) { foreach ($p in $procs) { "proc=$($p.Name)|$($p.ExecutablePath)" }; "procs_checked=1" }
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$roots = Get-ChildItem Cert:\LocalMachine\Root
+if ($roots) { foreach ($c in $roots) { "root=$([BitConverter]::ToString($sha.ComputeHash($c.RawData)).Replace('-',''))" }; "roots_checked=1" }
+$tcp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+if ($tcp) { "ip_router=$([int]$tcp.IPEnableRouter)" }
+$share = New-Object -ComObject HNetCfg.HNetShare
+if ($share) {
+  $ics = 0
+  foreach ($c in $share.EnumEveryConnection) { if ($share.INetSharingConfigurationForINetConnection.Invoke($c).SharingEnabled) { $ics = 1 } }
+  "ics=$ics"
+}
+$enrollments = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments'
+foreach ($e in $enrollments) {
+  $v = Get-ItemProperty $e.PSPath
+  if ($v.ProviderID -and $v.EnrollmentState -eq 1) { "mdm=$($v.ProviderID)|$($v.DiscoveryServiceFullURL)" }
+}
+if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Enrollments') { "mdm_checked=1" }
 "#;
 
 #[cfg(windows)]
@@ -403,10 +439,9 @@ pub(crate) async fn platform_facts() -> PlatformFacts {
         "-Command",
         WINDOWS_SCRIPT,
     ];
-    let report = run_with_timeout(&powershell, &ARGS, Duration::from_secs(15))
-        .await
-        .unwrap_or_default();
-    let report = parse::windows_report(&report);
+    // The process list and the root store make the report larger than other probes.
+    let raw = run_capped(&powershell, &ARGS, Duration::from_secs(15), 1024 * 1024).await;
+    let report = parse::windows_report(raw.as_deref().unwrap_or_default());
     PlatformFacts {
         kernel_version: None,
         disk_encrypted: report.disk_encrypted,
@@ -416,6 +451,7 @@ pub(crate) async fn platform_facts() -> PlatformFacts {
         domain_joined: report.domain_joined,
         device_integrity: None,
         security_update_age_days: report.security_update_age_days,
+        windows_report: raw,
     }
 }
 

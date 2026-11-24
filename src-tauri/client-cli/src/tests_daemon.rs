@@ -104,6 +104,14 @@ impl DesktopDaemonService for MockDaemon {
     }
 
 
+    async fn verify_client_integrity(
+        &self,
+        _req: Request<()>,
+    ) -> Result<Response<xguard_client_proto::xguard::client::v1::ClientIntegrityResponse>, Status>
+    {
+        Ok(Response::new(Default::default()))
+    }
+
     async fn list_interfaces(
         &self,
         _req: Request<()>,

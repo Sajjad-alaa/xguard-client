@@ -31,8 +31,8 @@ use xguard_client_common::dns_borrow;
 use xguard_client_proto::{
     conversions::normalize_allowed_ips,
     xguard::client::v1::{
-        CreateInterfaceRequest, DeleteServiceLocationsRequest, InterfaceData,
-        ListInterfacesResponse, ManagedInterfaceData, ReadInterfaceDataRequest,
+        ClientIntegrityResponse, CreateInterfaceRequest, DeleteServiceLocationsRequest,
+        InterfaceData, ListInterfacesResponse, ManagedInterfaceData, ReadInterfaceDataRequest,
         RemoveInterfaceRequest, SaveServiceLocationsRequest,
         desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
     },
@@ -598,6 +598,25 @@ impl DesktopDaemonService for DaemonService {
         Ok(Response::new(
             Box::pin(output_stream) as Self::ReadInterfaceDataStream
         ))
+    }
+
+    async fn verify_client_integrity(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<Response<ClientIntegrityResponse>, Status> {
+        debug!("Received VerifyClientIntegrity request");
+        let (binaries_intact, mismatched) =
+            tokio::task::spawn_blocking(crate::integrity::verify_installed)
+                .await
+                .map_err(|err| Status::internal(format!("integrity check failed: {err}")))?;
+        if binaries_intact == Some(false) {
+            warn!("XGuard client files do not match the release manifest: {mismatched:?}");
+        }
+        Ok(Response::new(ClientIntegrityResponse {
+            binaries_intact,
+            mismatched,
+            service_debugger_attached: crate::integrity::service_traced(),
+        }))
     }
 
     async fn list_interfaces(
