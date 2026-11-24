@@ -40,7 +40,9 @@ windows-service.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_RemoteDesktop"] }
 
 [dev-dependencies]
+ring = "0.17"
 tempfile.workspace = true
+wiremock.workspace = true
 
 [[bin]]
 name = "xguard-service"

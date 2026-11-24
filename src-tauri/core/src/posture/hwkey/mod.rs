@@ -1,10 +1,18 @@
 //! Hardware-bound ECDSA P-256 device identity (Wave B).
 //!
-//! Uses TPM 2.0 (`/dev/tpmrm0`) on Linux when available, or per-instance software P-256 keys
-//! stored in `0600` files elsewhere. Every signature enforces a strict domain-separated payload
-//! prefix allowlist (`ALLOWED_SIGNING_PREFIXES`).
+//! - Linux: TPM 2.0 (`/dev/tpmrm0`) when available, otherwise a software P-256 key in a `0600`
+//!   file under `/etc/xguard/hwkeys`, held by the privileged service.
+//! - Windows: a software P-256 key held by the service (reported as `software`; the NCrypt
+//!   Platform Crypto Provider is not implemented yet).
+//! - macOS: a software P-256 key held by the app (reported as `software`; the Secure Enclave is
+//!   not implemented yet).
+//!
+//! On Linux and Windows only the service holds the key and it signs only messages it builds
+//! itself: registration proofs ([`register`]), continuous reports (its monitor loop) and posture
+//! connect / MFA start over a Core-issued nonce with facts it collected (`SignDeviceStart`).
+//! There is no generic signing RPC and no user-level fallback key ([`client`]).
 
-pub mod daemon_signer;
+pub mod client;
 pub mod linux_tpm;
 #[cfg(target_os = "macos")]
 pub mod macos_se;
@@ -20,10 +28,10 @@ mod tests;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use chrono::Utc;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use xguard_client_proto::xguard::client_types::{HardwareKeyBacking, HardwareKeySignature};
+use xguard_client_proto::xguard::client_types::{
+    HardwareKeyBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
+};
 
 /// Standard X.509 SubjectPublicKeyInfo header for ECDSA P-256 (`secp256r1`), preceding the
 /// 65-byte uncompressed SEC1 point (`0x04 || X(32) || Y(32)`).
@@ -35,13 +43,18 @@ pub const P256_SPKI_HEADER: [u8; 26] = [
 /// Maximum payload length accepted for signing by the daemon or platform store.
 pub const MAX_SIGNING_PAYLOAD_LEN: usize = 4096;
 
-/// Allowed canonical message prefixes; arbitrary signing oracle requests are rejected.
-pub const ALLOWED_SIGNING_PREFIXES: [&[u8]; 4] = [
+/// Canonical message prefixes the key store signs (defense in depth: callers inside the service
+/// build every message themselves).
+pub const ALLOWED_SIGNING_PREFIXES: [&[u8]; 5] = [
     b"xguard-hwkey-register-v1\n",
+    b"xguard-hwkey-rotate-v1\n",
     b"xguard-posture-report-v1\n",
-    b"xguard-posture-connect-v1\n",
-    b"xguard-mfa-start-v1\n",
+    b"xguard-posture-connect-v2\n",
+    b"xguard-mfa-start-v2\n",
 ];
+
+/// Length of a Core-issued nonce (256 bits, lowercase hex).
+pub const SERVER_NONCE_LEN: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HwKeyError {
@@ -196,43 +209,113 @@ pub fn report_message(
     .into_bytes()
 }
 
-/// Domain-separated canonical posture-only connect message (matches Core verbatim).
+/// Domain-separated canonical posture-only connect message over a Core-issued nonce (matches
+/// Core verbatim).
 #[must_use]
 pub fn connect_message(
     location_id: i64,
     device_pubkey: &str,
-    timestamp: i64,
     nonce: &str,
     facts_digest: &str,
 ) -> Vec<u8> {
-    format!(
-        "xguard-posture-connect-v1\n{location_id}\n{device_pubkey}\n{timestamp}\n{nonce}\n{facts_digest}"
-    )
-    .into_bytes()
+    format!("xguard-posture-connect-v2\n{location_id}\n{device_pubkey}\n{nonce}\n{facts_digest}")
+        .into_bytes()
 }
 
-/// Domain-separated canonical MFA start message (`facts_digest` is empty when no posture).
+/// Domain-separated canonical MFA start message over a Core-issued nonce (`facts_digest` is
+/// empty when no posture; matches Core verbatim).
 #[must_use]
 pub fn mfa_start_message(
     location_id: i64,
     device_pubkey: &str,
-    timestamp: i64,
     nonce: &str,
     facts_digest: &str,
 ) -> Vec<u8> {
+    format!("xguard-mfa-start-v2\n{location_id}\n{device_pubkey}\n{nonce}\n{facts_digest}")
+        .into_bytes()
+}
+
+/// Domain-separated key rotation message, signed by the old key (matches Core verbatim).
+#[must_use]
+pub fn rotate_message(
+    device_pubkey: &str,
+    nonce: &str,
+    old_fingerprint: &str,
+    new_fingerprint: &str,
+    new_backing: HardwareKeyBacking,
+) -> Vec<u8> {
     format!(
-        "xguard-mfa-start-v1\n{location_id}\n{device_pubkey}\n{timestamp}\n{nonce}\n{facts_digest}"
+        "xguard-hwkey-rotate-v1\n{device_pubkey}\n{nonce}\n{old_fingerprint}\n{new_fingerprint}\n{}",
+        backing_as_str(new_backing)
     )
     .into_bytes()
 }
 
-/// Generates a 64-character lowercase hex random nonce for connect / MFA replay protection.
-pub fn random_nonce_hex() -> Result<String, HwKeyError> {
-    let mut bytes = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| HwKeyError::Crypto("OS CSPRNG failure".into()))?;
-    Ok(hex::encode(bytes))
+/// Whether `nonce` looks like a Core-issued nonce (64 lowercase hex characters).
+#[must_use]
+pub fn is_server_nonce(nonce: &str) -> bool {
+    nonce.len() == SERVER_NONCE_LEN && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a signed start request is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartPurpose {
+    PostureConnect,
+    MfaStart,
+}
+
+impl StartPurpose {
+    /// The canonical message for this purpose.
+    #[must_use]
+    pub fn message(self, location_id: i64, device_pubkey: &str, nonce: &str, digest: &str) -> Vec<u8> {
+        match self {
+            Self::PostureConnect => connect_message(location_id, device_pubkey, nonce, digest),
+            Self::MfaStart => mfa_start_message(location_id, device_pubkey, nonce, digest),
+        }
+    }
+
+    #[must_use]
+    pub const fn proto(self) -> HardwareKeySignaturePurpose {
+        match self {
+            Self::PostureConnect => HardwareKeySignaturePurpose::PostureConnect,
+            Self::MfaStart => HardwareKeySignaturePurpose::MfaStart,
+        }
+    }
+
+    #[must_use]
+    pub fn from_proto(raw: i32) -> Option<Self> {
+        match HardwareKeySignaturePurpose::try_from(raw).ok()? {
+            HardwareKeySignaturePurpose::PostureConnect => Some(Self::PostureConnect),
+            HardwareKeySignaturePurpose::MfaStart => Some(Self::MfaStart),
+            HardwareKeySignaturePurpose::KeyRotate | HardwareKeySignaturePurpose::Unspecified => {
+                None
+            }
+        }
+    }
+}
+
+/// Signs a connect or MFA start over a Core-issued `nonce` with `signer` (inside the service,
+/// or the app's own key store on macOS).
+pub async fn sign_start(
+    signer: &dyn HwKeySigner,
+    instance_uuid: &str,
+    purpose: StartPurpose,
+    location_id: i64,
+    device_pubkey: &str,
+    nonce: &str,
+    facts_digest: &str,
+) -> Result<HardwareKeySignature, HwKeyError> {
+    if !is_server_nonce(nonce) {
+        return Err(HwKeyError::DisallowedPayload);
+    }
+    let payload = purpose.message(location_id, device_pubkey, nonce, facts_digest);
+    let sig = signer.sign(instance_uuid, &payload).await?;
+    Ok(HardwareKeySignature {
+        key_fingerprint: sig.fingerprint,
+        timestamp: 0,
+        nonce: nonce.to_owned(),
+        signature: sig.signature,
+    })
 }
 
 /// Abstract signer used by continuous monitor, posture connect, MFA start, and registration.
@@ -249,27 +332,6 @@ pub trait HwKeySigner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<HwKeySig, HwKeyError>> + Send + 'a>>;
 }
 
-/// Signs a connect or MFA start payload and wraps it into [`HardwareKeySignature`].
-pub async fn sign_timestamped<F>(
-    signer: &dyn HwKeySigner,
-    instance_uuid: &str,
-    build_msg: F,
-) -> Result<HardwareKeySignature, HwKeyError>
-where
-    F: FnOnce(i64, &str) -> Vec<u8>,
-{
-    let timestamp = Utc::now().timestamp();
-    let nonce = random_nonce_hex()?;
-    let payload = build_msg(timestamp, &nonce);
-    let sig = signer.sign(instance_uuid, &payload).await?;
-    Ok(HardwareKeySignature {
-        key_fingerprint: sig.fingerprint,
-        timestamp,
-        nonce,
-        signature: sig.signature,
-    })
-}
-
 enum PlatformBackend {
     #[cfg(target_os = "linux")]
     Linux(linux_tpm::LinuxTpmKeyStore),
@@ -281,8 +343,7 @@ enum PlatformBackend {
     Software(software::SoftwareKeyStore),
 }
 
-/// Local platform hardware key store (runs inside the daemon on Linux/Windows and inside the
-/// app/fallback elsewhere).
+/// Local platform key store: inside the service on Linux and Windows, inside the app on macOS.
 pub struct PlatformHwKeyStore {
     backend: Arc<PlatformBackend>,
 }
@@ -293,6 +354,10 @@ impl PlatformHwKeyStore {
         Self::open_in(default_daemon_dir())
     }
 
+    /// The app's own key store. Only on platforms where the service does not hold the key
+    /// (macOS): on Linux and Windows a user-level key would be exportable by the user and
+    /// would not match the service's key, so there is none.
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[must_use]
     pub fn open_user() -> Self {
         Self::open_in(default_user_dir())
@@ -383,10 +448,17 @@ impl HwKeySigner for PlatformHwKeyStore {
     }
 }
 
+#[cfg(not(any(target_os = "linux", windows)))]
 fn default_user_dir() -> PathBuf {
     crate::app_data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("hwkeys")
+}
+
+/// Where the service keeps its keys and its record of registered instances.
+#[must_use]
+pub fn daemon_key_dir() -> PathBuf {
+    default_daemon_dir()
 }
 
 fn default_daemon_dir() -> PathBuf {
@@ -408,4 +480,12 @@ fn default_daemon_dir() -> PathBuf {
     {
         default_user_dir()
     }
+}
+
+/// Where a pre-2.2.1 app kept its user-level fallback keys (Linux and Windows). Only checked
+/// for leftovers to warn about; never used for signing.
+#[cfg(any(target_os = "linux", windows))]
+#[must_use]
+pub fn legacy_user_key_dir() -> Option<PathBuf> {
+    crate::app_data_dir().map(|dir| dir.join("hwkeys"))
 }

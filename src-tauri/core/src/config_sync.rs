@@ -492,13 +492,8 @@ pub async fn sync_instance(
     transaction.commit().await?;
     report.instance_name = instance.name.clone();
     if let Ok(Some(keys)) = WireguardKeys::find_by_instance_id(pool, instance_id).await {
-        let _ = crate::posture::hwkey::register::ensure_registered(
-            pool,
-            &instance,
-            &keys.pubkey,
-            &crate::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
-        )
-        .await;
+        let _ = crate::posture::hwkey::client::ensure_registered(pool, &instance, &keys.pubkey)
+            .await;
     }
     match poll.revision {
         Some(revision) => {

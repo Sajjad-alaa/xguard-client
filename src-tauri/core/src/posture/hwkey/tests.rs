@@ -12,11 +12,19 @@ use wiremock::{
 };
 
 use super::{
-    HwKeyError, HwKeySigner, P256_SPKI_HEADER, connect_message, encode_der_ecdsa_sig, encode_p256_spki,
+    HwKeyError, HwKeySigner, P256_SPKI_HEADER, StartPurpose, connect_message, encode_der_ecdsa_sig,
+    encode_p256_spki, is_server_nonce,
     linux_tpm::{LinuxTpmKeyStore, TpmTransport},
-    mfa_start_message, register::{register_hardware_key, ensure_registered}, register_message,
-    report_message, software::SoftwareKeyStore, spki_fingerprint, store, validate_signing_payload,
+    mfa_start_message,
+    register::{RegisterOutcome, register_hardware_key, register_or_confirm, request_sign_challenge},
+    register_message, report_message, rotate_message, sign_start, software::SoftwareKeyStore,
+    spki_fingerprint, store, validate_signing_payload,
 };
+use xguard_client_proto::xguard::client_types::{HardwareKeyBacking, HardwareKeySignaturePurpose};
+
+fn nonce(c: char) -> String {
+    c.to_string().repeat(64)
+}
 
 #[test]
 fn spki_and_software_roundtrip_verifies_with_ring() {
@@ -42,8 +50,9 @@ fn signing_prefix_allowlist_and_canonical_messages() {
     for good in [
         register_message("pk", "n", xguard_client_proto::xguard::client_types::HardwareKeyBacking::Tpm, "fp"),
         report_message(1, "pk", "n", 2, "d"),
-        connect_message(1, "pk", 100, "n", "d"),
-        mfa_start_message(1, "pk", 100, "n", ""),
+        connect_message(1, "pk", "n", "d"),
+        mfa_start_message(1, "pk", "n", ""),
+        rotate_message("pk", "n", "old", "new", HardwareKeyBacking::Tpm),
     ] {
         validate_signing_payload(&good).expect("allowed prefix must pass");
     }
@@ -53,9 +62,30 @@ fn signing_prefix_allowlist_and_canonical_messages() {
         "xguard-posture-report-v1\n3\nwg\nnn\n9\ndig"
     );
     assert_eq!(
-        String::from_utf8(mfa_start_message(5, "wg", 42, "nn", "")).unwrap(),
-        "xguard-mfa-start-v1\n5\nwg\n42\nnn\n"
+        String::from_utf8(mfa_start_message(5, "wg", "nn", "")).unwrap(),
+        "xguard-mfa-start-v2\n5\nwg\nnn\n"
     );
+    assert_eq!(
+        String::from_utf8(connect_message(5, "wg", "nn", "dig")).unwrap(),
+        "xguard-posture-connect-v2\n5\nwg\nnn\ndig"
+    );
+    assert_eq!(
+        String::from_utf8(rotate_message("wg", "nn", "a", "b", HardwareKeyBacking::Tpm)).unwrap(),
+        "xguard-hwkey-rotate-v1\nwg\nnn\na\nb\ntpm"
+    );
+    // The old client-timestamp messages are no longer signed.
+    for old in [
+        b"xguard-posture-connect-v1\n1\npk\n100\nn\nd".as_slice(),
+        b"xguard-mfa-start-v1\n1\npk\n100\nn\n".as_slice(),
+    ] {
+        assert!(matches!(
+            validate_signing_payload(old),
+            Err(HwKeyError::DisallowedPayload)
+        ));
+    }
+    assert!(is_server_nonce(&nonce('a')));
+    assert!(!is_server_nonce(&nonce('A')));
+    assert!(!is_server_nonce("abc"));
 
     assert!(matches!(
         validate_signing_payload(b"arbitrary-oracle-payload\n"),
@@ -234,7 +264,7 @@ async fn challenge_register_and_sqlite_persistence_roundtrip() {
         .and(path("/api/v1/posture/key/challenge"))
         .and(body_partial_json(json!({"pubkey": "wg-pub", "token": "tok-1"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "nonce": "server-challenge-nonce",
+            "nonce": nonce('a'),
             "expires_in_secs": 300
         })))
         .expect(1)
@@ -246,7 +276,7 @@ async fn challenge_register_and_sqlite_persistence_roundtrip() {
         .and(body_partial_json(json!({
             "pubkey": "wg-pub",
             "token": "tok-1",
-            "nonce": "server-challenge-nonce",
+            "nonce": nonce('a'),
             "public_key_spki_b64": BASE64.encode(&key.spki_der),
             "backing": key.backing as i32,
         })))
@@ -285,5 +315,230 @@ async fn challenge_register_and_sqlite_persistence_roundtrip() {
     assert_eq!(loaded.fingerprint, key.fingerprint);
     store::delete(&db_pool, 1).await.unwrap();
     assert!(store::load(&db_pool, 1).await.is_none());
-    let _ = ensure_registered;
+}
+
+#[tokio::test]
+async fn sign_start_signs_only_core_nonces_over_the_v2_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = super::PlatformHwKeyStore::open_in(dir.path().to_path_buf());
+    let key = signer.get_key("inst").await.unwrap();
+    // A client-chosen nonce (anything but 64 lowercase hex) is refused.
+    for bad in ["client-nonce-12345678", &nonce('A'), ""] {
+        assert!(matches!(
+            sign_start(&signer, "inst", StartPurpose::MfaStart, 3, "wg", bad, "").await,
+            Err(HwKeyError::DisallowedPayload)
+        ));
+    }
+    for purpose in [StartPurpose::MfaStart, StartPurpose::PostureConnect] {
+        let sig = sign_start(&signer, "inst", purpose, 3, "wg", &nonce('b'), "dig")
+            .await
+            .unwrap();
+        assert_eq!(sig.nonce, nonce('b'));
+        assert_eq!(sig.timestamp, 0);
+        assert_eq!(sig.key_fingerprint, key.fingerprint);
+        let der = BASE64.decode(&sig.signature).unwrap();
+        let pk = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..]);
+        pk.verify(&purpose.message(3, "wg", &nonce('b'), "dig"), &der)
+            .expect("signature over the canonical v2 message");
+    }
+    assert_eq!(
+        StartPurpose::from_proto(HardwareKeySignaturePurpose::MfaStart as i32),
+        Some(StartPurpose::MfaStart)
+    );
+    assert_eq!(
+        StartPurpose::from_proto(HardwareKeySignaturePurpose::KeyRotate as i32),
+        None
+    );
+    assert_eq!(StartPurpose::from_proto(99), None);
+}
+
+#[tokio::test]
+async fn register_or_confirm_proves_possession_when_already_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = super::PlatformHwKeyStore::open_in(dir.path().to_path_buf());
+    let key = signer.get_key("inst").await.unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/challenge"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "device already has a registered hardware key",
+            "code": "device_key_already_registered",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/sign-challenge"))
+        .and(body_partial_json(json!({
+            "pubkey": "wg", "token": "tok", "location_id": 0,
+            "purpose": HardwareKeySignaturePurpose::KeyRotate as i32,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce": nonce('c'), "expires_in_secs": 120,
+        })))
+        .mount(&server)
+        .await;
+    // Core verifies the rotation to the same key and answers with the registered key.
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/rotate"))
+        .and(body_partial_json(json!({
+            "nonce": nonce('c'),
+            "public_key_spki_b64": BASE64.encode(&key.spki_der),
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "fingerprint": key.fingerprint,
+            "backing": key.backing as i32,
+            "attestation_status": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    assert_eq!(
+        register_or_confirm(&url, "wg", "tok", "inst", &signer).await,
+        RegisterOutcome::Registered {
+            fingerprint: key.fingerprint.clone(),
+            backing: key.backing,
+        }
+    );
+    let rotate = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path().ends_with("key/rotate"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&rotate.body).unwrap();
+    // Both signatures are by this key: over the rotation to itself, and the registration proof.
+    let pk = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..]);
+    let old_sig = BASE64.decode(body["old_key_signature"].as_str().unwrap()).unwrap();
+    pk.verify(
+        &rotate_message("wg", &nonce('c'), &key.fingerprint, &key.fingerprint, key.backing),
+        &old_sig,
+    )
+    .unwrap();
+    let proof = BASE64.decode(body["proof_signature"].as_str().unwrap()).unwrap();
+    pk.verify(
+        &register_message("wg", &nonce('c'), key.backing, &key.fingerprint),
+        &proof,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn register_or_confirm_reports_conflicts_revocation_and_old_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = super::PlatformHwKeyStore::open_in(dir.path().to_path_buf());
+    // Another key registered: the possession proof is refused.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/challenge"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "already", "code": "device_key_already_registered",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/sign-challenge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce": nonce('d'), "expires_in_secs": 120,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/rotate"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": "Hardware key signature invalid: old key: signature verification failed",
+            "code": "posture_signature_invalid",
+        })))
+        .mount(&server)
+        .await;
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    assert!(matches!(
+        register_or_confirm(&url, "wg", "tok", "inst", &signer).await,
+        RegisterOutcome::Conflict(_)
+    ));
+
+    let revoked = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": "revoked", "code": "device_revoked",
+        })))
+        .mount(&revoked)
+        .await;
+    let url = reqwest::Url::parse(&revoked.uri()).unwrap();
+    assert!(matches!(
+        register_or_confirm(&url, "wg", "tok", "inst", &signer).await,
+        RegisterOutcome::Conflict(_)
+    ));
+
+    let old = MockServer::start().await;
+    let url = reqwest::Url::parse(&old.uri()).unwrap();
+    assert!(matches!(
+        register_or_confirm(&url, "wg", "tok", "inst", &signer).await,
+        RegisterOutcome::Unsupported(_)
+    ));
+
+    // A sign challenge answer that is not a Core nonce is refused.
+    let bad = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/sign-challenge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce": "short", "expires_in_secs": 120,
+        })))
+        .mount(&bad)
+        .await;
+    let url = reqwest::Url::parse(&bad.uri()).unwrap();
+    assert!(
+        request_sign_challenge(&url, "wg", "tok", 1, HardwareKeySignaturePurpose::MfaStart)
+            .await
+            .is_err()
+    );
+}
+
+/// Linux and Windows: the app has no key of its own. With the service unreachable nothing is
+/// registered, nothing is signed, and no user-level key appears.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn no_user_level_fallback_when_the_service_is_unreachable() {
+    use crate::database::models::{
+        NoId,
+        instance::{ClientTrafficPolicy, Instance, OpenIdProviderKind},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // SAFETY: test-only override of the service socket, read when the channel connects.
+    unsafe {
+        std::env::set_var(
+            "XGUARD_DAEMON_SOCKET",
+            dir.path().join("no-service.sock").to_str().unwrap(),
+        );
+    }
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let instance = Instance {
+        id: NoId,
+        name: "acme".into(),
+        uuid: "uuid-no-fallback".into(),
+        url: "https://core.example".into(),
+        proxy_url: "https://proxy.example".into(),
+        username: "alice".into(),
+        token: Some("polling-token".into()),
+        client_traffic_policy: ClientTrafficPolicy::None,
+        enterprise_enabled: false,
+        disable_tunnels: false,
+        openid_display_name: None,
+        openid_provider_kind: OpenIdProviderKind::Custom,
+        mfa_configured_methods: None,
+        mfa_contract: crate::mfa_contract::MfaContract::Legacy,
+        mfa_capabilities: None,
+        smtp_configured: None,
+        openid_available: None,
+    }
+    .save(&pool)
+    .await
+    .unwrap();
+    let before = super::legacy_user_key_dir().map(|d| std::fs::read_dir(d.join("software")).map(Iterator::count).unwrap_or(0));
+    assert!(!super::client::ensure_registered(&pool, &instance, "wg").await);
+    let after = super::legacy_user_key_dir().map(|d| std::fs::read_dir(d.join("software")).map(Iterator::count).unwrap_or(0));
+    assert_eq!(before, after);
+    assert!(store::load(&pool, instance.id).await.is_none());
 }

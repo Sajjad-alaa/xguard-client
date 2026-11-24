@@ -1,4 +1,8 @@
-//! macOS Secure Enclave hardware key store with software fallback.
+//! macOS key store: a per-instance software P-256 key held by the app (macOS has no XGuard
+//! service that runs the posture loop), reported to Core as `software`.
+//!
+//! The Secure Enclave (`kSecAttrTokenIDSecureEnclave`) is not implemented yet: it cannot be
+//! built or tested here. Policies that require a hardware backing therefore fail on macOS.
 
 use std::path::PathBuf;
 

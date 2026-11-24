@@ -1,4 +1,4 @@
-//! Software ECDSA P-256 fallback key store (PKCS#8 DER in 0600 files).
+//! Software ECDSA P-256 key store (PKCS#8 DER in 0600 files). Reported as `software`.
 
 use std::{
     fs,
@@ -66,6 +66,23 @@ impl SoftwareKeyStore {
             backing: HardwareKeyBacking::Software,
             attestation: None,
         })
+    }
+
+    /// The existing key of `instance_id`, without creating one (`None` when there is none).
+    pub fn existing_key(&self, instance_id: &str) -> Result<Option<HwKeyPublic>, HwKeyError> {
+        if !self.key_path(instance_id).is_file() {
+            return Ok(None);
+        }
+        self.get_key(instance_id).map(Some)
+    }
+
+    /// Removes the key of `instance_id`, if any.
+    pub fn delete(&self, instance_id: &str) -> Result<(), HwKeyError> {
+        match fs::remove_file(self.key_path(instance_id)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(HwKeyError::Storage(format!("failed removing key file: {err}"))),
+        }
     }
 
     pub fn sign(&self, instance_id: &str, payload: &[u8]) -> Result<(Vec<u8>, String), HwKeyError> {

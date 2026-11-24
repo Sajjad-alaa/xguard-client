@@ -1,0 +1,529 @@
+//! The service's side of the hardware device key.
+//!
+//! The service never signs a message a caller built. It signs:
+//! - registration proofs and rotation proofs it builds itself, for the instance it registers
+//!   ([`HwKeyService::register`]);
+//! - continuous posture reports, in its own monitor loop, over facts it collected;
+//! - posture connect and MFA start messages it builds over facts it collected and a nonce Core
+//!   issued ([`HwKeyService::sign_start`]). The caller passes only the instance, location,
+//!   purpose, nonce and the location's probe config (whose digest is part of the signed facts).
+//!
+//! Instances become known to the service only through its own registration with Core
+//! ([`InstanceRegistry`], a root-owned `0600` file next to the keys): the proxy URL and device
+//! key of an instance are pinned there, and monitor and signing requests are checked against
+//! that record instead of trusting the caller.
+//!
+//! Callers are checked from the socket's peer credentials (`SO_PEERCRED`, Linux): root, or a
+//! member of the `xguard` group whose running executable matches the release manifest (when the
+//! build has one). This is defense in depth on top of the socket's `0660 root:xguard` mode; it
+//! does not stop code running as the same user from injecting into a genuine XGuard process.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+use tonic::Status;
+use tracing::{debug, info, warn};
+use url::Url;
+use xguard_client_core::posture::{
+    hwkey::{
+        HwKeySigner, PlatformHwKeyStore, StartPurpose, backing_as_str, is_server_nonce,
+        register::{self, RegisterOutcome},
+        sign_start,
+    },
+    monitor::{FactsSource, facts_digest},
+    posture_endpoint, probe_store,
+};
+use xguard_client_proto::xguard::{
+    client::v1::{
+        HardwareKeyRotation, RegisterHardwareKeyRequest, RegisterHardwareKeyResponse,
+        RegisterHardwareKeyState, SignDeviceStartRequest, SignDeviceStartResponse,
+    },
+    client_types::{DevicePostureFacts, HardwareKeyBacking, PostureProbeConfig},
+};
+
+/// Instances one service registers at most.
+const MAX_INSTANCES: usize = 64;
+const MAX_TOKEN_LEN: usize = 256;
+const MAX_PUBKEY_LEN: usize = 128;
+const MAX_PROBE_ENTRIES: usize = 512;
+const REGISTRY_FILE: &str = "instances.json";
+
+/// What the service registered with Core for one instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredInstance {
+    pub proxy_url: String,
+    pub device_pubkey: String,
+    pub fingerprint: String,
+    pub backing: String,
+}
+
+/// The service's own record of the instances it registered its key with.
+pub struct InstanceRegistry {
+    path: PathBuf,
+    entries: Mutex<HashMap<String, RegisteredInstance>>,
+}
+
+impl InstanceRegistry {
+    /// Loads the registry from `dir` (empty when missing or unreadable).
+    #[must_use]
+    pub fn open(dir: &Path) -> Self {
+        let path = dir.join(REGISTRY_FILE);
+        let entries = match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|err| {
+                warn!("Ignoring the unreadable hardware key registry {}: {err}", path.display());
+                HashMap::new()
+            }),
+            Err(_) => HashMap::new(),
+        };
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, RegisteredInstance>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn get(&self, instance_id: &str) -> Option<RegisteredInstance> {
+        self.lock().get(instance_id).cloned()
+    }
+
+    /// Records (or replaces) the registration of `instance_id` and saves the file.
+    pub fn record(&self, instance_id: &str, entry: RegisteredInstance) -> Result<(), String> {
+        let mut entries = self.lock();
+        if !entries.contains_key(instance_id) && entries.len() >= MAX_INSTANCES {
+            return Err("too many registered instances".into());
+        }
+        entries.insert(instance_id.to_owned(), entry);
+        let raw = serde_json::to_vec(&*entries).map_err(|err| err.to_string())?;
+        drop(entries);
+        write_private(&self.path, &raw).map_err(|err| err.to_string())
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// The process on the other end of the socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
+impl Peer {
+    /// The peer of a request on the service's Unix socket.
+    #[cfg(unix)]
+    pub fn of<T>(request: &tonic::Request<T>) -> Option<Self> {
+        let info = request
+            .extensions()
+            .get::<tonic::transport::server::UdsConnectInfo>()?;
+        let cred = info.peer_cred?;
+        Some(Self {
+            uid: cred.uid(),
+            gid: cred.gid(),
+            pid: cred.pid(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn of<T>(_request: &tonic::Request<T>) -> Option<Self> {
+        None
+    }
+}
+
+/// How callers are checked.
+#[derive(Clone, Debug)]
+pub enum PeerPolicy {
+    /// Unit tests calling the RPCs directly (no socket, no peer).
+    Trusted,
+    /// The real socket (Linux): root, or a member of the group whose executable matches the
+    /// manifest (when there is one).
+    Enforce { group_gid: Option<u32> },
+}
+
+/// Facts about the caller's process, for the posture facts of a signed start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerIntegrity {
+    /// The running executable matches the release manifest (`None`: no manifest or unknown).
+    pub executable_ok: Option<bool>,
+    /// A debugger is attached to the caller (`None`: unknown).
+    pub traced: Option<bool>,
+}
+
+#[cfg(target_os = "linux")]
+fn proc_status_field(pid: i32, field: &str) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field).map(|rest| rest.trim().to_owned()))
+}
+
+/// Whether the peer belongs to `gid` (primary or supplementary group).
+#[cfg(target_os = "linux")]
+fn peer_in_group(peer: &Peer, gid: u32) -> bool {
+    if peer.gid == gid {
+        return true;
+    }
+    peer.pid
+        .and_then(|pid| proc_status_field(pid, "Groups:"))
+        .is_some_and(|groups| {
+            groups
+                .split_whitespace()
+                .filter_map(|g| g.parse::<u32>().ok())
+                .any(|g| g == gid)
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_in_group(peer: &Peer, gid: u32) -> bool {
+    peer.gid == gid
+}
+
+/// The caller's running executable and debugger state (Linux: `/proc/<pid>/exe`, which is the
+/// file the process runs even if it was replaced or deleted on disk, and `TracerPid`).
+#[must_use]
+pub fn peer_integrity(peer: Option<&Peer>, manifest: &[(String, String)]) -> PeerIntegrity {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(pid) = peer.and_then(|p| p.pid) else {
+            return PeerIntegrity::default();
+        };
+        let traced = proc_status_field(pid, "TracerPid:")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|tracer| tracer != 0);
+        let executable_ok = if manifest.is_empty() {
+            None
+        } else {
+            crate::integrity::sha256_of_running_exe(pid)
+                .map(|hash| manifest.iter().any(|(_, expected)| *expected == hash))
+        };
+        PeerIntegrity {
+            executable_ok,
+            traced,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (peer, manifest);
+        PeerIntegrity::default()
+    }
+}
+
+/// Checks the caller of a sensitive RPC. Returns the peer for later checks.
+pub fn authorize_peer(
+    policy: &PeerPolicy,
+    peer: Option<Peer>,
+    manifest: &[(String, String)],
+    rpc: &str,
+) -> Result<Option<Peer>, Status> {
+    let PeerPolicy::Enforce { group_gid } = policy else {
+        return Ok(peer);
+    };
+    let Some(peer) = peer else {
+        warn!("Refused {rpc}: the caller's credentials are unknown");
+        return Err(Status::permission_denied("caller not allowed"));
+    };
+    if peer.uid == 0 {
+        return Ok(Some(peer));
+    }
+    if let Some(gid) = group_gid {
+        if !peer_in_group(&peer, *gid) {
+            warn!(
+                "Refused {rpc} from uid {} (pid {:?}): not in the XGuard group",
+                peer.uid, peer.pid
+            );
+            return Err(Status::permission_denied("caller not allowed"));
+        }
+    }
+    if !manifest.is_empty() {
+        let integrity = peer_integrity(Some(&peer), manifest);
+        if integrity.executable_ok != Some(true) {
+            warn!(
+                "Refused {rpc} from uid {} (pid {:?}): the caller is not an XGuard client \
+                 binary from this release",
+                peer.uid, peer.pid
+            );
+            return Err(Status::permission_denied("caller not allowed"));
+        }
+    } else {
+        debug!(
+            "{rpc} from uid {} (pid {:?}); development build, executable not checked",
+            peer.uid, peer.pid
+        );
+    }
+    Ok(Some(peer))
+}
+
+fn invalid(message: &str) -> Status {
+    Status::invalid_argument(message.to_owned())
+}
+
+fn validate_instance(instance_id: &str) -> Result<(), Status> {
+    if instance_id.is_empty()
+        || instance_id.len() > 64
+        || !instance_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(invalid("invalid instance ID"));
+    }
+    Ok(())
+}
+
+fn validate_probes(probes: &PostureProbeConfig) -> Result<PostureProbeConfig, Status> {
+    if probes.forbidden_processes.len() > MAX_PROBE_ENTRIES
+        || probes.trusted_root_sha256.len() > MAX_PROBE_ENTRIES
+    {
+        return Err(invalid("posture probe config too large"));
+    }
+    Ok(probe_store::sanitize(probes))
+}
+
+/// Merges the caller's process integrity into facts the service collected: a modified or
+/// unknown caller binary fails `client_integrity_ok`, a traced caller sets `debugger_attached`.
+#[must_use]
+pub fn apply_peer_integrity(
+    mut facts: DevicePostureFacts,
+    integrity: PeerIntegrity,
+) -> DevicePostureFacts {
+    if integrity.executable_ok == Some(false) {
+        facts.client_integrity_ok = Some(false);
+    }
+    facts.debugger_attached = match (facts.debugger_attached, integrity.traced) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (own, None) => own,
+        (None, Some(false)) => None,
+        (Some(false), Some(false)) => Some(false),
+    };
+    facts
+}
+
+/// Registration, signing and the instance registry of the service.
+pub struct HwKeyService {
+    pub(crate) store: Arc<PlatformHwKeyStore>,
+    pub(crate) registry: Arc<InstanceRegistry>,
+    /// One registration at a time (no duplicate registrations racing each other).
+    register_lock: tokio::sync::Mutex<()>,
+}
+
+impl HwKeyService {
+    #[must_use]
+    pub fn new(store: Arc<PlatformHwKeyStore>, registry: Arc<InstanceRegistry>) -> Self {
+        Self {
+            store,
+            registry,
+            register_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Registers the service's key for an instance with Core (or confirms it, or completes a
+    /// rotation signed by an old key) and pins the instance's proxy URL and device key.
+    pub async fn register(
+        &self,
+        request: RegisterHardwareKeyRequest,
+    ) -> Result<RegisterHardwareKeyResponse, Status> {
+        validate_instance(&request.instance_id)?;
+        if request.device_pubkey.is_empty() || request.device_pubkey.len() > MAX_PUBKEY_LEN {
+            return Err(invalid("invalid device key"));
+        }
+        if request.token.is_empty() || request.token.len() > MAX_TOKEN_LEN {
+            return Err(invalid("invalid device token"));
+        }
+        let proxy_url =
+            Url::parse(&request.proxy_url).map_err(|_| invalid("invalid proxy URL"))?;
+        posture_endpoint(&proxy_url, "key/challenge").map_err(|err| invalid(&err.to_string()))?;
+        if let Some(rotation) = &request.rotation {
+            if !is_server_nonce(&rotation.nonce)
+                || rotation.old_key_signature.is_empty()
+                || rotation.old_key_signature.len() > 256
+            {
+                return Err(invalid("invalid key rotation"));
+            }
+        }
+
+        let _guard = self.register_lock.lock().await;
+        let key = self
+            .store
+            .get_key(&request.instance_id)
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?;
+        let pinned = RegisteredInstance {
+            proxy_url: proxy_url.to_string(),
+            device_pubkey: request.device_pubkey.clone(),
+            fingerprint: key.fingerprint.clone(),
+            backing: backing_as_str(key.backing).to_owned(),
+        };
+        if request.rotation.is_none()
+            && self.registry.get(&request.instance_id).as_ref() == Some(&pinned)
+        {
+            return Ok(registered(&key.fingerprint, key.backing));
+        }
+
+        let outcome = match request.rotation {
+            Some(HardwareKeyRotation {
+                nonce,
+                old_key_signature,
+            }) => {
+                register::rotate_to(
+                    &proxy_url,
+                    &request.device_pubkey,
+                    &request.token,
+                    &request.instance_id,
+                    &*self.store,
+                    &nonce,
+                    old_key_signature,
+                )
+                .await
+            }
+            None => {
+                register::register_or_confirm(
+                    &proxy_url,
+                    &request.device_pubkey,
+                    &request.token,
+                    &request.instance_id,
+                    &*self.store,
+                )
+                .await
+            }
+        };
+        Ok(match outcome {
+            RegisterOutcome::Registered {
+                fingerprint,
+                backing,
+            } => {
+                if let Err(err) = self.registry.record(&request.instance_id, pinned) {
+                    warn!("Failed to record the hardware key registration: {err}");
+                    return Err(Status::resource_exhausted(err));
+                }
+                info!(
+                    "Hardware key {fingerprint} registered for instance {}",
+                    request.instance_id
+                );
+                registered(&fingerprint, backing)
+            }
+            RegisterOutcome::Conflict(message) => {
+                response(RegisterHardwareKeyState::Conflict, message)
+            }
+            RegisterOutcome::Unsupported(message) => {
+                response(RegisterHardwareKeyState::Unsupported, message)
+            }
+            RegisterOutcome::Deferred(message) => {
+                response(RegisterHardwareKeyState::Deferred, message)
+            }
+        })
+    }
+
+    /// The registered instance a monitor or signing request refers to; the proxy URL and device
+    /// key, when given, must match the record.
+    pub fn known_instance(
+        &self,
+        instance_id: &str,
+        proxy_url: Option<&Url>,
+        device_pubkey: Option<&str>,
+    ) -> Result<RegisteredInstance, Status> {
+        let entry = self.registry.get(instance_id).ok_or_else(|| {
+            Status::failed_precondition(
+                "the instance is not registered with the XGuard service; register its \
+                 hardware key first",
+            )
+        })?;
+        if proxy_url.is_some_and(|url| url.as_str() != entry.proxy_url)
+            || device_pubkey.is_some_and(|key| key != entry.device_pubkey)
+        {
+            warn!("Refused a request for instance {instance_id} with another proxy URL or key");
+            return Err(Status::failed_precondition(
+                "the proxy URL or device key differs from the instance the service registered",
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Collects the facts (when asked) and signs a posture connect or MFA start over Core's
+    /// nonce, for a registered instance.
+    pub async fn sign_start(
+        &self,
+        request: SignDeviceStartRequest,
+        facts_source: &dyn FactsSource,
+        integrity: PeerIntegrity,
+    ) -> Result<SignDeviceStartResponse, Status> {
+        validate_instance(&request.instance_id)?;
+        let purpose = StartPurpose::from_proto(request.purpose)
+            .ok_or_else(|| invalid("only posture connect and MFA start can be signed"))?;
+        if !is_server_nonce(&request.nonce) {
+            return Err(invalid("the nonce must be the one Core issued"));
+        }
+        if request.location_id <= 0 {
+            return Err(invalid("invalid location ID"));
+        }
+        let entry = self.known_instance(&request.instance_id, None, None)?;
+        let facts = if request.collect_facts {
+            let probes = validate_probes(&request.probes.unwrap_or_default())?;
+            Some(apply_peer_integrity(
+                facts_source.collect(probes).await,
+                integrity,
+            ))
+        } else {
+            None
+        };
+        let digest = facts.as_ref().map(facts_digest).unwrap_or_default();
+        let signature = sign_start(
+            &*self.store,
+            &request.instance_id,
+            purpose,
+            request.location_id,
+            &entry.device_pubkey,
+            &request.nonce,
+            &digest,
+        )
+        .await
+        .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(SignDeviceStartResponse {
+            facts,
+            hardware_signature: Some(signature),
+        })
+    }
+}
+
+fn registered(fingerprint: &str, backing: HardwareKeyBacking) -> RegisterHardwareKeyResponse {
+    RegisterHardwareKeyResponse {
+        state: RegisterHardwareKeyState::Registered as i32,
+        fingerprint: fingerprint.to_owned(),
+        backing: backing as i32,
+        message: String::new(),
+    }
+}
+
+fn response(state: RegisterHardwareKeyState, message: String) -> RegisterHardwareKeyResponse {
+    RegisterHardwareKeyResponse {
+        state: state as i32,
+        message,
+        ..Default::default()
+    }
+}

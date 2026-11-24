@@ -424,32 +424,29 @@ pub async fn authorize_location(
     let proxy_url = Url::parse(&instance.proxy_url)
         .map_err(|err| other(format!("Invalid proxy URL: {err}")))?;
     info!("Checking device posture for location {}", location.name);
-    let facts = collect_for_location(pool, location).await;
-    let _ = hwkey::register::ensure_registered(
+    // With a registered hardware key the service collects and signs the facts over a Core
+    // nonce; otherwise the app collects them.
+    let signed = hwkey::client::signed_start(
         pool,
         &instance,
+        location,
         &keys.pubkey,
-        &hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
-    )
-    .await;
-    let digest = monitor::facts_digest(&facts);
-    let hardware_signature = hwkey::sign_timestamped(
-        &hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
-        &instance.uuid,
-        |timestamp, nonce| {
-            hwkey::connect_message(location.network_id, &keys.pubkey, timestamp, nonce, &digest)
-        },
+        hwkey::StartPurpose::PostureConnect,
+        true,
     )
     .await
-    .map_err(|err| warn!("Posture connect hardware signature skipped: {err}"))
-    .ok();
+    .map_err(other)?;
+    let facts = match signed.facts {
+        Some(facts) => facts,
+        None => collect_for_location(pool, location).await,
+    };
     let key = posture_connect_signed(
         &proxy_url,
         location.network_id,
         keys.pubkey,
         token,
         facts,
-        hardware_signature,
+        signed.signature,
     )
     .await?;
     Ok(Some(key).filter(|key| !key.is_empty()))

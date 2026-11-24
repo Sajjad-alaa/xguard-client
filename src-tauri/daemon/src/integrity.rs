@@ -7,6 +7,17 @@
 //!
 //! Hashes are cached by file size and modification time, so a scan every minute does not
 //! re-read binaries that did not change.
+//!
+//! Limits, stated plainly:
+//! - [`verify_installed`] hashes the files found on disk (next to the service, then the
+//!   install folders), not the processes that run. A user can run a modified copy from
+//!   elsewhere while the installed files stay intact.
+//! - So when the UI or CLI calls the service, the service also hashes the caller's running
+//!   executable ([`sha256_of_running_exe`], from the socket's `SO_PEERCRED` pid through
+//!   `/proc/<pid>/exe`, Linux only) and checks its debugger state. This catches a modified or
+//!   foreign binary, not code injected into a genuine binary at run time (`LD_PRELOAD`,
+//!   `ptrace` by the same user), and the pid is checked shortly after the connection was made.
+//! - Windows and macOS: the caller is not checked (not implemented here).
 
 use std::{
     collections::HashMap,
@@ -66,21 +77,7 @@ fn sha256_file(path: &Path) -> Option<String> {
     if let Some(hash) = HASH_CACHE.lock().ok()?.get(&key) {
         return Some(hash.clone());
     }
-    let mut file = fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let hash: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash = hash_reader(fs::File::open(path).ok()?)?;
     if let Ok(mut cache) = HASH_CACHE.lock() {
         if cache.len() > 64 {
             cache.clear();
@@ -116,7 +113,64 @@ pub fn verify(manifest: &[(String, String)], dirs: &[PathBuf]) -> (Option<bool>,
 /// Verifies the installed client against the embedded manifest.
 #[must_use]
 pub fn verify_installed() -> (Option<bool>, Vec<String>) {
-    verify(&parse_manifest(MANIFEST), &search_dirs())
+    verify(&manifest(), &search_dirs())
+}
+
+/// The manifest embedded at build time (empty in development builds).
+#[must_use]
+pub fn manifest() -> Vec<(String, String)> {
+    parse_manifest(MANIFEST)
+}
+
+#[cfg(target_os = "linux")]
+type ExeKey = (u64, u64, u64, Option<SystemTime>);
+#[cfg(target_os = "linux")]
+static EXE_CACHE: LazyLock<Mutex<HashMap<ExeKey, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// SHA-256 of the executable process `pid` runs (`/proc/<pid>/exe`: the file the process was
+/// started from, even if it was replaced or deleted since). Cached by device, inode, size and
+/// modification time.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn sha256_of_running_exe(pid: i32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = PathBuf::from(format!("/proc/{pid}/exe"));
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BINARY {
+        return None;
+    }
+    let key = (meta.dev(), meta.ino(), meta.len(), meta.modified().ok());
+    if let Some(hash) = EXE_CACHE.lock().ok()?.get(&key) {
+        return Some(hash.clone());
+    }
+    let hash = hash_reader(fs::File::open(&path).ok()?)?;
+    if let Ok(mut cache) = EXE_CACHE.lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, hash.clone());
+    }
+    Some(hash)
+}
+
+fn hash_reader(mut reader: impl Read) -> Option<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 /// Whether a debugger is attached to the service.
@@ -191,6 +245,17 @@ mod tests {
         );
         // No manifest (development build): unknown.
         assert_eq!(verify(&[], &dirs), (None, Vec::new()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_executable_is_hashed_from_proc() {
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let expected = hash_reader(fs::File::open(std::env::current_exe().unwrap()).unwrap());
+        assert_eq!(sha256_of_running_exe(pid), expected);
+        // Cached the second time, same answer.
+        assert_eq!(sha256_of_running_exe(pid), expected);
+        assert_eq!(sha256_of_running_exe(i32::MAX), None);
     }
 
     #[test]

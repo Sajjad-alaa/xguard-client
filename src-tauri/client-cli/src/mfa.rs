@@ -375,38 +375,19 @@ async fn start_session(
         .map_err(|e| CliError::Other(format!("Invalid proxy URL: {e}")))?;
     check_proxy_scheme(&proxy_url);
 
-    // Locations with posture policies check the device while MFA starts.
-    let posture = if location.posture_check_required {
-        Some(xguard_core::posture::collect_for_location(pool, location).await)
-    } else {
-        None
-    };
-    let _ = xguard_core::posture::hwkey::register::ensure_registered(
+    // Locations with posture policies check the device while MFA starts. With a registered
+    // hardware key the service collects and signs the facts over a Core nonce.
+    let signed = xguard_core::posture::hwkey::client::signed_start(
         pool,
         instance,
+        location,
         &wireguard_keys.pubkey,
-        &xguard_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
-    )
-    .await;
-    let digest = posture
-        .as_ref()
-        .map(xguard_core::posture::monitor::facts_digest)
-        .unwrap_or_default();
-    let hardware_signature = xguard_core::posture::hwkey::sign_timestamped(
-        &xguard_core::posture::hwkey::daemon_signer::CLIENT_HWKEY_SIGNER,
-        &instance.uuid,
-        |timestamp, nonce| {
-            xguard_core::posture::hwkey::mfa_start_message(
-                location.network_id,
-                &wireguard_keys.pubkey,
-                timestamp,
-                nonce,
-                &digest,
-            )
-        },
+        xguard_core::posture::hwkey::StartPurpose::MfaStart,
+        location.posture_check_required,
     )
     .await
-    .ok();
+    .map_err(CliError::Other)?;
+    let (posture, hardware_signature) = (signed.facts, signed.signature);
     debug!("Starting MFA session for location {}", location.name);
     let contract = instance.mfa_contract;
     let start = mfa::mfa_start(
