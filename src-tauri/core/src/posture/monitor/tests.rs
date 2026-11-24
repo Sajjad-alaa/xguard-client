@@ -448,14 +448,17 @@ async fn cached_collect_keys_by_normalized_probes() {
     let a = PostureProbeConfig {
         forbidden_processes: vec!["Ngrok".into(), "teamviewer".into()],
         trusted_root_sha256: vec!["AB".repeat(32)],
+        ..Default::default()
     };
     let a_equiv = PostureProbeConfig {
         forbidden_processes: vec!["teamviewer".into(), "ngrok".into(), "ngrok".into()],
         trusted_root_sha256: vec!["ab".repeat(32)],
+        ..Default::default()
     };
     let b = PostureProbeConfig {
         forbidden_processes: vec!["anydesk".into()],
         trusted_root_sha256: vec![],
+        ..Default::default()
     };
 
     let f1 = cached_collect(a, |p| {
@@ -575,4 +578,150 @@ async fn run_monitor_with_signer_signs_reports() {
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..])
         .verify(&msg, &sig_der)
         .expect("signed report must verify");
+}
+
+#[tokio::test]
+async fn cached_collect_separates_custom_checks_and_monitor_applies_challenge_probes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xguard_client_proto::xguard::client_types::{
+        PostureCustomCheck, PostureCustomCheckKind, PostureCustomCheckResult, PostureCheckOutcome,
+    };
+
+    let check_a = PostureCustomCheck {
+        id: "cc_1111111111111111".into(),
+        kind: PostureCustomCheckKind::FileExists as i32,
+        path: Some("/tmp/a".into()),
+        ..Default::default()
+    };
+    let check_b = PostureCustomCheck {
+        id: "cc_2222222222222222".into(),
+        kind: PostureCustomCheckKind::FileExists as i32,
+        path: Some("/tmp/b".into()),
+        ..Default::default()
+    };
+    let p1 = PostureProbeConfig {
+        custom_checks: vec![check_a.clone()],
+        ..Default::default()
+    };
+    let p2 = PostureProbeConfig {
+        custom_checks: vec![check_b.clone()],
+        ..Default::default()
+    };
+
+    let calls = AtomicUsize::new(0);
+    let _ = cached_collect(p1.clone(), |p| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            DevicePostureFacts {
+                custom_check_results: p
+                    .custom_checks
+                    .into_iter()
+                    .map(|c| PostureCustomCheckResult {
+                        id: c.id,
+                        outcome: PostureCheckOutcome::True as i32,
+                        matched_detail: c.path,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+    })
+    .await;
+    let r2 = cached_collect(p2, |p| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            DevicePostureFacts {
+                custom_check_results: p
+                    .custom_checks
+                    .into_iter()
+                    .map(|c| PostureCustomCheckResult {
+                        id: c.id,
+                        outcome: PostureCheckOutcome::True as i32,
+                        matched_detail: c.path,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r2.custom_check_results[0].id, "cc_2222222222222222");
+
+    struct ProbeRecordingFacts(StdMutex<Vec<PostureProbeConfig>>);
+    impl FactsSource for ProbeRecordingFacts {
+        fn collect(
+            &self,
+            probes: PostureProbeConfig,
+        ) -> Pin<Box<dyn Future<Output = DevicePostureFacts> + Send + '_>> {
+            self.0.lock().unwrap().push(probes);
+            Box::pin(async {
+                DevicePostureFacts {
+                    os: PostureOs::Linux as i32,
+                    client_version: "2.4.0".into(),
+                    disk_encrypted: Some(true),
+                    facts_revision: 4,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    let nonce = "a".repeat(64);
+    let next_nonce = "b".repeat(64);
+    let ch = json!({
+        "nonce": nonce, "interval_secs": 1, "jitter_percent": 0,
+        "full_report_period_secs": 900, "full_report_required": true,
+        "expires_in_secs": 10, "last_sequence": 0,
+        "probes": {
+            "forbidden_processes": ["frpc"],
+            "trusted_root_sha256": [],
+            "custom_checks": [check_a],
+            "catalog_products": [],
+            "collect_windows_av_status": false,
+        }
+    });
+    let next_ch = json!({
+        "nonce": next_nonce, "interval_secs": 1, "jitter_percent": 0,
+        "full_report_period_secs": 900, "full_report_required": false,
+        "expires_in_secs": 10, "last_sequence": 1,
+        "probes": {
+            "forbidden_processes": ["ngrok"],
+            "trusted_root_sha256": [],
+            "custom_checks": [check_b],
+            "catalog_products": [],
+            "collect_windows_av_status": true,
+        }
+    });
+    let (server, _) = edge(vec![
+        ok(ch),
+        ok(report(PostureReportStatus::Compliant, &"d".repeat(64), Some(next_ch))),
+        ok(json!({
+            "status": PostureReportStatus::Compliant as i32,
+            "failed_checks": [],
+            "action": 2,
+            "digest": "e".repeat(64),
+            "next": null,
+            "session_ended": true,
+            "quarantined": false,
+        })),
+    ])
+    .await;
+
+    let seen_probes = Arc::new(ProbeRecordingFacts(StdMutex::new(Vec::new())));
+    let (tx, _rx) = watch::channel(PostureMonitorStatus::default());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_monitor(target(&server), seen_probes.clone(), tx, CancellationToken::new(), options()),
+    )
+    .await
+    .unwrap();
+
+    let recorded = seen_probes.0.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].forbidden_processes, ["frpc"]);
+    assert_eq!(recorded[0].custom_checks[0].id, "cc_1111111111111111");
+    assert_eq!(recorded[1].forbidden_processes, ["ngrok"]);
+    assert_eq!(recorded[1].custom_checks[0].id, "cc_2222222222222222");
+    assert!(recorded[1].collect_windows_av_status);
 }

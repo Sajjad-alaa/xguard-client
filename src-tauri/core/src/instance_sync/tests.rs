@@ -449,6 +449,7 @@ async fn test_posture_probe_inputs_follow_the_config(pool: SqlitePool) {
     let probes = PostureProbeConfig {
         forbidden_processes: vec!["ngrok".into(), "chisel".into()],
         trusted_root_sha256: vec!["AB".repeat(32)],
+        ..Default::default()
     };
     let mut with_probes = config(1, "office", "vpn.example.com:51820");
     with_probes.posture_check_required = Some(true);
@@ -473,6 +474,7 @@ async fn test_posture_probe_inputs_follow_the_config(pool: SqlitePool) {
     changed.posture_probes = Some(PostureProbeConfig {
         forbidden_processes: vec!["anydesk".into()],
         trusted_root_sha256: Vec::new(),
+        ..Default::default()
     });
     apply(
         &pool,
@@ -507,6 +509,7 @@ async fn test_posture_probe_inputs_follow_the_config(pool: SqlitePool) {
         Some(&PostureProbeConfig {
             forbidden_processes: vec!["ngrok".into()],
             trusted_root_sha256: Vec::new(),
+            ..Default::default()
         }),
     )
     .await

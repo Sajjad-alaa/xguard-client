@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod collect;
+pub mod custom_checks;
 pub mod hwkey;
 pub mod monitor;
 pub mod parse;
@@ -38,9 +39,8 @@ pub mod probe_store;
 
 /// The set of facts this client reports (`DevicePostureFacts.facts_revision`): 2 adds
 /// antivirus, directory membership and update age on macOS and Linux; 3 adds the enterprise
-/// probes (EDR agents, watchlist, root CAs, MDM, self-integrity, debugger, IP forwarding,
-/// joined domain).
-pub const FACTS_REVISION: u32 = 3;
+/// probes; 4 adds custom posture checks, dynamic catalog AV/EDR entries, and Windows AV status.
+pub const FACTS_REVISION: u32 = 4;
 /// Limit for asking the background service about the client's integrity.
 const INTEGRITY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for collecting all facts.
@@ -191,6 +191,10 @@ pub async fn collect_with_integrity(
         domain_name: enterprise.domain_name,
         developer_options_enabled: None,
         adb_enabled: None,
+        custom_check_results: enterprise.custom_check_results,
+        windows_av_products: enterprise.windows_av_products,
+        catalog_version: enterprise.catalog_version,
+        av_signature_age_days: enterprise.av_signature_age_days,
     };
     debug!("Collected device posture: {facts:?}");
     facts
@@ -495,6 +499,7 @@ mod tests {
         let probes = PostureProbeConfig {
             forbidden_processes: vec![own.clone(), "surely-not-running-xyz".into()],
             trusted_root_sha256: vec!["00".repeat(32)],
+            ..Default::default()
         };
         let facts = collect_with(&probes).await;
         assert_eq!(facts.process_watchlist_checked, Some(true));

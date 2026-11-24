@@ -386,19 +386,36 @@ $pdesk = Get-ItemProperty 'HKCU:\Software\Policies\Microsoft\Windows\Control Pan
 "saver_policy_active=$($pdesk.ScreenSaveActive)"
 "saver_policy_secure=$($pdesk.ScreenSaverIsSecure)"
 "inactivity_timeout=$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').InactivityTimeoutSecs)"
-"av_states=$((Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct).productState -join ',')"
+$avProducts = Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct
+"av_states=$(($avProducts.productState) -join ',')"
+foreach ($av in $avProducts) {
+  if ($av.displayName) { "wsc=$($av.displayName)|$($av.productState)" }
+}
+$mp = Get-MpComputerStatus
+if ($mp) {
+  "defender_rt=$($mp.RealTimeProtectionEnabled)"
+  if ($null -ne $mp.AntivirusSignatureAge) { "defender_sig_age=$($mp.AntivirusSignatureAge)" }
+}
 "domain_joined=$((Get-CimInstance Win32_ComputerSystem).PartOfDomain)"
 $h = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
 if ($h) { "update_age_days=$([int]((Get-Date) - $h.InstalledOn).TotalDays)" }
 $cs = Get-CimInstance Win32_ComputerSystem
 if ($cs.PartOfDomain) { "domain_name=$($cs.Domain)" }
-foreach ($s in @('CSFalconService','SentinelAgent','Sense','WazuhSvc','osqueryd')) {
+foreach ($svc in (Get-CimInstance Win32_Service)) {
+  if ($svc.Name) { "svc=$($svc.Name)|$($svc.State)" }
+}
+foreach ($s in @('CSFalconService','SentinelAgent','Sense','WinDefend','WazuhSvc','osqueryd','EPSecurityService','ntrtscan','ds_agent','Sophos Health Service','ekrn','AVP','mfetp','SepMasterService','cyserver','CbDefense','ElasticEndpoint','CiscoAMP','FortiEDRCollectorService','cpda','F-Secure Hoster','MBAMService','HuntressAgent','CybereasonActiveProbe','ir_agent','Tanium Client','QualysAgent','CylanceSvc','ArcticWolfAgent','avast! Antivirus','WRSVC','PSUAMain','DeepSvc')) {
   $svc = Get-CimInstance Win32_Service -Filter "Name='$s'"
   if ($svc) {
     $exe = "$($svc.PathName)"
     if ($exe -match '^\s*"([^"]+)"') { $exe = $Matches[1] } elseif ($exe -match '^\s*(.+?\.exe)') { $exe = $Matches[1] }
     $sig = Get-AuthenticodeSignature -LiteralPath $exe
     "edr=$s|$($svc.State)|$($sig.Status)|$($sig.SignerCertificate.Subject)"
+  }
+}
+foreach ($rk in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+  foreach ($item in (Get-ItemProperty $rk)) {
+    if ($item.DisplayName) { "app=$($item.DisplayName)|$($item.DisplayVersion)" }
   }
 }
 $procs = Get-CimInstance Win32_Process
