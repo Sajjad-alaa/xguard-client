@@ -22,7 +22,7 @@ use tonic::Code;
 use crate::{connection::apple::tunnel_stats, database::models::get_all_tunnels_locations};
 #[cfg(not(target_os = "macos"))]
 use crate::{
-    connection::daemon_client::DAEMON_CLIENT,
+    connection::daemon_client::daemon_client,
     database::models::{location::Location, tunnel::Tunnel},
 };
 use crate::{
@@ -124,8 +124,7 @@ pub async fn active_state(_pool: &DbPool) -> Result<Vec<ActiveConnectionInfo>, E
 #[cfg(not(target_os = "macos"))]
 pub async fn active_state(pool: &DbPool) -> Result<Vec<ActiveConnectionInfo>, Error> {
     let request = tonic::Request::new(());
-    let response = DAEMON_CLIENT
-        .clone()
+    let response = daemon_client()
         .list_interfaces(request)
         .await
         .map_err(|err| {

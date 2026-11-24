@@ -732,7 +732,7 @@ pub mod app {
         Monitors::new_with_signer(
             Arc::new(super::SystemFacts),
             super::MonitorOptions::default(),
-            Some(Arc::new(super::hwkey::PlatformHwKeyStore::open_user())),
+            Some(super::hwkey::client::app_key_store()),
         )
     });
 

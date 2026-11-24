@@ -1,7 +1,9 @@
-//! Windows TPM/NCrypt hardware key store with software fallback.
+//! Windows key store: a per-instance software P-256 key held by the service (SYSTEM), reported
+//! to Core as `software`.
 //!
-//! Full NCrypt PCP backend (`Microsoft Platform Crypto Provider`) falls back cleanly to the
-//! per-instance software P-256 key store when hardware PCP is unavailable.
+//! The TPM-backed NCrypt Platform Crypto Provider is not implemented yet: it cannot be built
+//! or tested here, and a key that claims `tpm` without being in the TPM would be worse than an
+//! honest software key. Policies that require a hardware backing therefore fail on Windows.
 
 use std::path::PathBuf;
 

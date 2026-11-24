@@ -32,7 +32,7 @@ pub fn daemon_socket_path() -> String {
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
 
-pub static DAEMON_CLIENT: LazyLock<DesktopDaemonServiceClient<Channel>> = LazyLock::new(|| {
+fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
     debug!("Setting up gRPC client");
     let endpoint = Endpoint::from_static("http://localhost");
     let channel;
@@ -77,4 +77,19 @@ pub static DAEMON_CLIENT: LazyLock<DesktopDaemonServiceClient<Channel>> = LazyLo
         }));
     }
     DesktopDaemonServiceClient::new(channel)
-});
+}
+
+pub static DAEMON_CLIENT: LazyLock<DesktopDaemonServiceClient<Channel>> =
+    LazyLock::new(build_daemon_client);
+
+/// Returns a client handle for the background service. When a debug/test process sets
+/// `XGUARD_DAEMON_SOCKET`, builds a fresh channel on the caller's current Tokio runtime so
+/// independent `#[sqlx::test]` runtimes do not outlive a process-global worker task.
+#[must_use]
+pub fn daemon_client() -> DesktopDaemonServiceClient<Channel> {
+    #[cfg(all(unix, any(test, debug_assertions)))]
+    if std::env::var_os("XGUARD_DAEMON_SOCKET").is_some() {
+        return build_daemon_client();
+    }
+    DAEMON_CLIENT.clone()
+}
