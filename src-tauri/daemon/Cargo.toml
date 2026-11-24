@@ -12,6 +12,9 @@ version.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 xguard-client-common = { path = "../common" }
+# Continuous device posture: the scan loop and the probes.
+xguard-client-core = { path = "../core" }
+url.workspace = true
 xguard-client-proto = { path = "../client-proto" }
 xguard_wireguard_rs.workspace = true
 serde.workspace = true

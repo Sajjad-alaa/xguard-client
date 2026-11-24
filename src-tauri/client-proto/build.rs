@@ -3,7 +3,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tonic_prost_build::configure()
         // These types contain sensitive data.
-        .skip_debug(["SaveServiceLocationsRequest"])
+        .skip_debug([
+            "SaveServiceLocationsRequest",
+            "PostureMonitorRequest",
+            "PostureChallengeRequest",
+            "PostureReportRequest",
+        ])
         // Enable optional fields.
         .protoc_arg("--experimental_allow_proto3_optional")
         // Make sure empty DNS is deserialized correctly as `None`.
@@ -59,10 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Use proto defaults for missing fields in enrollment types that
         // may differ across proxy versions.
         .type_attribute(".xguard.client_types.AdminInfo", "#[serde(default)]")
-        .type_attribute(
-            ".xguard.client_types.InitialUserInfo",
-            "#[serde(default)]",
-        )
+        .type_attribute(".xguard.client_types.InitialUserInfo", "#[serde(default)]")
         .type_attribute(
             ".xguard.client_types.EnrollmentSettings",
             "#[serde(default)]",
@@ -78,12 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".xguard.client_types.PostureProcessMatch",
             "#[serde(default)]",
         )
-        .type_attribute(
-            ".xguard.client_types.MfaCapabilities",
-            "#[serde(default)]",
-        )
+        .type_attribute(".xguard.client_types.MfaCapabilities", "#[serde(default)]")
         .type_attribute(
             ".xguard.client_types.EnrollmentStartResponse",
+            "#[serde(default)]",
+        )
+        // Continuous posture responses: tolerate fields a newer or older Edge leaves out.
+        .type_attribute(".xguard.client_types.PostureChallenge", "#[serde(default)]")
+        .type_attribute(
+            ".xguard.client_types.PostureReportResponse",
             "#[serde(default)]",
         )
         .compile_protos(

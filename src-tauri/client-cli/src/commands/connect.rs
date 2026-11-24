@@ -1,20 +1,20 @@
-use std::io::{stderr, stdin, IsTerminal};
+use std::io::{IsTerminal, stderr, stdin};
 
+use secrecy::ExposeSecret;
+use serde_json::{Value, json};
+use tracing::info;
 use xguard_client_proto::xguard::client_types::MfaMethod;
 use xguard_core::{
-    connection::{active_state::active_state, bring_up, ConnectionTarget},
-    database::models::{instance::Instance, location::LocationMfaMethod, Id},
     ConnectionType,
+    connection::{ConnectionTarget, active_state::active_state, bring_up},
+    database::models::{Id, instance::Instance, location::LocationMfaMethod},
 };
-use secrecy::ExposeSecret;
-use serde_json::{json, Value};
-use tracing::info;
 
 use crate::{
     mfa,
     mfa_code::CodeSource,
     output::CommandOutput,
-    resolve::{resolve_connect_target, ResolvedTarget, TargetSpec},
+    resolve::{ResolvedTarget, TargetSpec, resolve_connect_target},
     state::{CliError, State},
 };
 
@@ -119,7 +119,6 @@ pub async fn handle(
                         CliError::Other(format!("Instance {} not found", location.instance_id))
                     })?;
 
-
                 let psk = if multistep {
                     let psk = mfa::authorize_multistep(
                         location,
@@ -148,17 +147,10 @@ pub async fn handle(
                     }
                     psk
                 } else if plan[0] == MfaMethod::Oidc {
-                    mfa::authorize_oidc(location, &instance, &state.pool, json)
-                        .await?
+                    mfa::authorize_oidc(location, &instance, &state.pool, json).await?
                 } else if plan[0] == MfaMethod::MobileApprove {
-                    mfa::authorize_mobile_approve(
-                        location,
-                        &instance,
-                        qr_file,
-                        &state.pool,
-                        json,
-                    )
-                    .await?
+                    mfa::authorize_mobile_approve(location, &instance, qr_file, &state.pool, json)
+                        .await?
                 } else {
                     // Determine the MFA code source from CLI flags.
                     let code_source = code
@@ -176,14 +168,7 @@ pub async fn handle(
                         )));
                     };
 
-                    mfa::authorize(
-                        location,
-                        &source,
-                        &instance,
-                        plan[0],
-                        &state.pool,
-                    )
-                    .await?
+                    mfa::authorize(location, &source, &instance, plan[0], &state.pool).await?
                 };
                 (
                     location.name.clone(),
@@ -208,12 +193,20 @@ pub async fn handle(
     };
 
     info!("Connecting to {target_name}...");
+    let monitored = match &target {
+        ResolvedTarget::Location(loc) if loc.posture_check_required => Some(loc.clone()),
+        _ => None,
+    };
     let conn_target = match target {
         ResolvedTarget::Location(loc) => ConnectionTarget::Location(loc),
         ResolvedTarget::Tunnel(tun) => ConnectionTarget::Tunnel(tun),
     };
 
-    bring_up(conn_target, psk, mtu, &state.pool, routing_override).await?;
+    let interface_name = bring_up(conn_target, psk, mtu, &state.pool, routing_override).await?;
+    // Continuous posture: the background service re-checks the device while connected.
+    if let Some(location) = monitored {
+        xguard_core::posture::monitor::app::start(&state.pool, &location, &interface_name).await;
+    }
 
     Ok(ConnectResult::Connected { name: target_name })
 }

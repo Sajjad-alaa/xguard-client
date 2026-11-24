@@ -2,6 +2,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
+    future::Future,
     pin::Pin,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
@@ -32,8 +33,9 @@ use xguard_client_proto::{
     conversions::normalize_allowed_ips,
     xguard::client::v1::{
         ClientIntegrityResponse, CreateInterfaceRequest, DeleteServiceLocationsRequest,
-        InterfaceData, ListInterfacesResponse, ManagedInterfaceData, ReadInterfaceDataRequest,
-        RemoveInterfaceRequest, SaveServiceLocationsRequest,
+        InterfaceData, ListInterfacesResponse, ListPostureMonitorsResponse, ManagedInterfaceData,
+        PostureMonitorRequest, ReadInterfaceDataRequest, RemoveInterfaceRequest,
+        SaveServiceLocationsRequest, StopPostureMonitorRequest,
         desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
     },
 };
@@ -53,6 +55,10 @@ use crate::service_locations::{
     store::{Store, StoreError, StoredInstance, validate_dns, validate_instance_id},
     wake_reconciler,
 };
+use url::Url;
+use xguard_client_core::posture::monitor::{FactsSource, MonitorOptions, MonitorTarget, Monitors};
+use xguard_client_proto::xguard::client_types::{DevicePostureFacts, PostureProbeConfig};
+
 use crate::{VERSION, config::Config};
 
 /// Starts the service-location reconciler; returns the manager the RPCs use.
@@ -102,7 +108,41 @@ pub(crate) type WG = WGApi<Kernel>;
 #[cfg(target_os = "macos")]
 pub(crate) type WG = WGApi<Userspace>;
 
-#[derive(Default)]
+/// Collects posture facts inside the privileged daemon without calling its own gRPC endpoint.
+struct DaemonFacts;
+
+impl FactsSource for DaemonFacts {
+    fn collect(
+        &self,
+        probes: PostureProbeConfig,
+    ) -> Pin<Box<dyn Future<Output = DevicePostureFacts> + Send + '_>> {
+        Box::pin(xguard_client_core::posture::monitor::cached_collect(
+            probes,
+            |p| async move {
+                let (binaries_intact, mismatched) =
+                    tokio::task::spawn_blocking(crate::integrity::verify_installed)
+                        .await
+                        .unwrap_or_else(|err| {
+                            warn!("Client integrity check failed: {err}");
+                            (None, Vec::new())
+                        });
+                if binaries_intact == Some(false) {
+                    warn!(
+                        "XGuard client files do not match the release manifest: {}",
+                        mismatched.join(", ")
+                    );
+                }
+                let service_debugger = crate::integrity::service_traced();
+                xguard_client_core::posture::collect_with_integrity(
+                    &p,
+                    Some((binaries_intact, service_debugger)),
+                )
+                .await
+            },
+        ))
+    }
+}
+
 pub(crate) struct DaemonService {
     // Map of running `WGApi`s; key is interface name.
     wgapis: Arc<RwLock<HashMap<IfName, WG>>>,
@@ -111,6 +151,24 @@ pub(crate) struct DaemonService {
     /// Service-location tunnels, kept apart from the app's tunnels.
     #[cfg(any(windows, target_os = "linux"))]
     service_locations: Option<Arc<tokio::sync::Mutex<ServiceLocationManager>>>,
+    /// Continuous device posture: one scan loop per connected posture-checked location.
+    posture: Arc<Monitors>,
+}
+
+impl Default for DaemonService {
+    fn default() -> Self {
+        Self {
+            wgapis: Arc::new(RwLock::new(HashMap::new())),
+            stats_period: Duration::default(),
+            stat_tasks: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(any(windows, target_os = "linux"))]
+            service_locations: None,
+            posture: Arc::new(Monitors::new(
+                Arc::new(DaemonFacts),
+                MonitorOptions::default(),
+            )),
+        }
+    }
 }
 
 impl DaemonService {
@@ -122,6 +180,10 @@ impl DaemonService {
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
             service_locations: None,
+            posture: Arc::new(Monitors::new(
+                Arc::new(DaemonFacts),
+                MonitorOptions::default(),
+            )),
         }
     }
 
@@ -445,6 +507,10 @@ impl DesktopDaemonService for DaemonService {
         let _span = info_span!("remove_interface", interface_name = &ifname).entered();
         debug!("Removing interface {ifname}");
 
+        // The session on this interface ended: stop its posture monitor (quarantined devices
+        // keep reporting to lift the quarantine).
+        self.posture.interface_removed(&ifname);
+
         // Stop stats task.
         if let Ok(mut tasks) = self.stat_tasks.lock() {
             if let Some(handle) = tasks.remove(&ifname) {
@@ -673,6 +739,62 @@ impl DesktopDaemonService for DaemonService {
         );
         Ok(Response::new(ListInterfacesResponse { interfaces }))
     }
+
+    async fn start_posture_monitor(
+        &self,
+        request: tonic::Request<PostureMonitorRequest>,
+    ) -> Result<Response<()>, Status> {
+        let target = posture_target(request.into_inner())?;
+        let location = target.location_name.clone();
+        self.posture.start(target).map_err(|err| {
+            warn!("Refused a posture monitor request from the app: {err}");
+            Status::invalid_argument(err)
+        })?;
+        info!("Started continuous posture monitoring for location {location}");
+        Ok(Response::new(()))
+    }
+
+    async fn stop_posture_monitor(
+        &self,
+        request: tonic::Request<StopPostureMonitorRequest>,
+    ) -> Result<Response<()>, Status> {
+        let request = request.into_inner();
+        if self.posture.stop(&request.instance_id, request.location_id) {
+            info!(
+                "Stopped continuous posture monitoring for location {}",
+                request.location_id
+            );
+        }
+        Ok(Response::new(()))
+    }
+
+    async fn list_posture_monitors(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<Response<ListPostureMonitorsResponse>, Status> {
+        Ok(Response::new(ListPostureMonitorsResponse {
+            monitors: self.posture.list(),
+        }))
+    }
+}
+
+/// Converts and validates a monitor request from the app. The token is never logged.
+fn posture_target(request: PostureMonitorRequest) -> Result<MonitorTarget, Status> {
+    let proxy_url = Url::parse(&request.proxy_url)
+        .map_err(|_| Status::invalid_argument("invalid proxy URL"))?;
+    let mut target = MonitorTarget {
+        instance_id: request.instance_id,
+        location_id: request.location_id,
+        location_name: request.location_name,
+        proxy_url,
+        pubkey: request.device_pubkey,
+        token: request.token,
+        interface_name: request.interface_name,
+        probes: request.probes.unwrap_or_default(),
+    };
+    target.validate().map_err(Status::invalid_argument)?;
+    target.probes = xguard_client_core::posture::probe_store::sanitize(&target.probes);
+    Ok(target)
 }
 
 #[cfg(unix)]
@@ -822,6 +944,84 @@ pub(crate) async fn run_server(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    fn posture_request(proxy_url: &str) -> PostureMonitorRequest {
+        PostureMonitorRequest {
+            instance_id: "0b0c3a52-3c27-4d4e-9a0c-3a8b7f1e2d11".into(),
+            location_id: 3,
+            location_name: "Office".into(),
+            proxy_url: proxy_url.into(),
+            device_pubkey: "device-public-key".into(),
+            token: "polling-token".into(),
+            interface_name: "xg0".into(),
+            probes: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_posture_monitor_rpcs() {
+        let service = DaemonService::default();
+        // Only HTTPS (or HTTP to loopback), and a token.
+        let mut oversized_probes = posture_request("https://edge.example.com");
+        oversized_probes.probes = Some(PostureProbeConfig {
+            forbidden_processes: (0..513).map(|i| format!("p{i}")).collect(),
+            trusted_root_sha256: vec![],
+        });
+        for request in [
+            posture_request("http://edge.example.com"),
+            posture_request("not a url"),
+            PostureMonitorRequest {
+                token: String::new(),
+                ..posture_request("https://edge.example.com")
+            },
+            oversized_probes,
+        ] {
+            let status = service
+                .start_posture_monitor(tonic::Request::new(request))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+        }
+        // Port 9 on loopback: nothing listens, the monitor keeps retrying.
+        service
+            .start_posture_monitor(tonic::Request::new(posture_request("http://127.0.0.1:9")))
+            .await
+            .unwrap();
+        let list = service
+            .list_posture_monitors(tonic::Request::new(()))
+            .await
+            .unwrap()
+            .into_inner()
+            .monitors;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].location_id, 3);
+        assert_eq!(list[0].location_name, "Office");
+        // The token never leaves the service.
+        assert!(!format!("{list:?}").contains("polling-token"));
+        // Removing the interface stops the monitor.
+        service.posture.interface_removed("xg0");
+        assert!(
+            service
+                .list_posture_monitors(tonic::Request::new(()))
+                .await
+                .unwrap()
+                .into_inner()
+                .monitors
+                .is_empty()
+        );
+        service
+            .start_posture_monitor(tonic::Request::new(posture_request("http://127.0.0.1:9")))
+            .await
+            .unwrap();
+        service
+            .stop_posture_monitor(tonic::Request::new(StopPostureMonitorRequest {
+                instance_id: "0b0c3a52-3c27-4d4e-9a0c-3a8b7f1e2d11".into(),
+                location_id: 3,
+            }))
+            .await
+            .unwrap();
+        assert!(service.posture.list().is_empty());
+    }
 
     #[tokio::test]
     async fn test_stopping_stat_tasks_closes_streams() {

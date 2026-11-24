@@ -22,6 +22,7 @@ import type {
   MfaSetupFinishResult,
   MfaSetupStartResult,
   NewAppVersionInfo,
+  PostureMonitorStatus,
   ProvisioningConfig,
   RoutingArgs,
   SaveConfigArgs,
@@ -149,6 +150,9 @@ const disconnectLocations = (locationIds: number[]): Promise<void> =>
   invoke(TauriCommand.DisconnectLocations, { locationIds });
 
 const getPostureData = async (): Promise<unknown> => invoke(TauriCommand.GetPostureData);
+
+const getPostureMonitors = async (): Promise<PostureMonitorStatus[]> =>
+  invoke(TauriCommand.GetPostureMonitors);
 
 const swapToFullView = async () => invoke(TauriCommand.SwapToFullView);
 
@@ -391,6 +395,7 @@ export const api = {
   getAllActiveConnections,
   disconnectLocations,
   getPostureData,
+  getPostureMonitors,
   // Window
   swapToFullView,
   initiateConfigureFactorScreen,

@@ -9029,10 +9029,12 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "windows-core 0.100.0",
  "windows-service",
  "windows-sys 0.61.2",
  "xguard-client-common",
+ "xguard-client-core",
  "xguard-client-proto",
  "xguard_wireguard_rs",
 ]

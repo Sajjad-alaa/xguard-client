@@ -2,21 +2,21 @@ use std::{env, str::FromStr, sync::LazyLock};
 #[cfg(target_os = "macos")]
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     thread::spawn,
 };
 
 use log::{Level, LevelFilter};
-use tauri::{async_runtime, AppHandle, Builder, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Builder, Manager, RunEvent, WindowEvent, async_runtime};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_log::{Target, TargetKind};
 #[cfg(target_os = "macos")]
 use xguard_client_core::connection::sync_locations_and_tunnels;
 use xguard_client_core::{
     connection::active_connections::close_all_connections,
-    version::{check_app_version, should_show_welcome, VersionCheckResult},
+    version::{VersionCheckResult, check_app_version, should_show_welcome},
 };
 
 #[cfg(unix)]
@@ -24,23 +24,22 @@ use crate::set_perms;
 #[cfg(windows)]
 use crate::utils::sync_connections;
 use crate::{
+    LOG_FILENAME, VERSION,
     app_config::AppConfig,
     appstate::AppState,
     autostart,
     commands::*,
     database::{
-        handle_db_migrations,
+        DB_POOL, handle_db_migrations,
         models::{location_stats::LocationStats, tunnel::TunnelStats},
-        DB_POOL,
     },
     events::handle_deep_link,
     periodic::run_periodic_tasks,
     provisioning::handle_client_initialization,
     session_state::{self, PersistedSessionState},
     tray::{configure_tray_icon, setup_tray},
-    utils::{load_log_targets, DEFAULT_SERVICE_LOG_DIR},
+    utils::{DEFAULT_SERVICE_LOG_DIR, load_log_targets},
     window_manager::*,
-    LOG_FILENAME, VERSION,
 };
 #[cfg(target_os = "macos")]
 use crate::{
@@ -198,6 +197,7 @@ pub fn run_app() {
             take_pending_add_instance,
             get_platform_header,
             get_posture_data,
+            get_posture_monitors,
             set_location_mfa_step_plan,
             open_tray_window,
             open_full_view_window,

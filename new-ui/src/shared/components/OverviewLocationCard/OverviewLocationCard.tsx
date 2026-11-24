@@ -32,6 +32,7 @@ import { LocationCardConnectionInfo } from '../LocationCard/components/LocationC
 import { LocationCardConnectionTiles } from '../LocationCard/components/LocationCardConnectionTiles/LocationCardConnectionTiles';
 import { LocationCardHeaderInfo } from '../LocationCard/components/LocationCardHeaderInfo/LocationCardHeaderInfo';
 import { LocationCardMfaEdit } from '../LocationCard/components/LocationCardMfaEdit/LocationCardMfaEdit';
+import { PostureMonitorStatus } from '../PostureMonitorStatus/PostureMonitorStatus';
 import { Toggle } from '../Toggle/Toggle';
 
 interface Props {
@@ -212,6 +213,7 @@ export const OverviewLocationCard = ({ location, instance }: Props) => {
           </Fragment>
         )}
       </div>
+      <PostureMonitorStatus location={location} instanceUuid={instance?.uuid} />
       <Divider spacing={ThemeSpacing.Lg} />
       <LocationCardConnectionInfo location={location} />
     </div>

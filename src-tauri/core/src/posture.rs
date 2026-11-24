@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod collect;
+pub mod monitor;
 pub mod parse;
 mod probe_collect;
 pub mod probe_parse;
@@ -122,12 +123,31 @@ pub async fn collect() -> DevicePostureFacts {
 
 /// Collects posture facts about this device. Never fails: unknown facts stay unset.
 pub async fn collect_with(probes: &PostureProbeConfig) -> DevicePostureFacts {
+    collect_with_integrity(probes, None).await
+}
+
+/// Collects posture facts about this device, optionally supplying in-process integrity results
+/// so the background service itself does not call its own RPC endpoint.
+pub async fn collect_with_integrity(
+    probes: &PostureProbeConfig,
+    integrity_override: Option<(Option<bool>, Option<bool>)>,
+) -> DevicePostureFacts {
     let work = async {
         let platform = collect::platform_facts().await;
-        let (enterprise, (integrity, service_debugger)) = tokio::join!(
-            probe_collect::enterprise_facts(probes, platform.windows_report.as_deref()),
-            service_integrity(),
-        );
+        let (enterprise, (integrity, service_debugger)) = match integrity_override {
+            Some(pair) => {
+                let enterprise =
+                    probe_collect::enterprise_facts(probes, platform.windows_report.as_deref())
+                        .await;
+                (enterprise, pair)
+            }
+            None => {
+                tokio::join!(
+                    probe_collect::enterprise_facts(probes, platform.windows_report.as_deref()),
+                    service_integrity(),
+                )
+            }
+        };
         (platform, enterprise, integrity, service_debugger)
     };
     let (platform, enterprise, client_integrity_ok, service_debugger) =
@@ -193,13 +213,13 @@ pub fn rejection_reasons(message: &str) -> String {
         .join(", ")
 }
 
-/// Upper bound on a posture connect response.
-const MAX_POSTURE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Upper bound on a posture response.
+pub(crate) const MAX_POSTURE_RESPONSE_BYTES: usize = 1024 * 1024;
 const POSTURE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POSTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const POSTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Never follows redirects so the device polling token and posture cannot be redirected elsewhere.
-static POSTURE_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+pub(crate) static POSTURE_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .redirect(Policy::none())
         .connect_timeout(POSTURE_CONNECT_TIMEOUT)
@@ -222,6 +242,37 @@ fn is_loopback_host(url: &Url) -> bool {
 /// Builds the posture connect endpoint for `proxy_url`, requiring HTTPS (or loopback HTTP), no
 /// embedded credentials, and preserving any path prefix on `proxy_url`.
 pub fn posture_connect_url(proxy_url: &Url) -> Result<Url, MfaError> {
+    posture_endpoint(proxy_url, "connect")
+}
+
+/// Reads a response body of at most `limit` bytes.
+pub(crate) async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("Posture response exceeded size limit".into());
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("Failed to read proxy response: {}", err.without_url()))?
+    {
+        if raw.len() + chunk.len() > limit {
+            return Err("Posture response exceeded size limit".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
+/// Builds the posture endpoint `api/v1/posture/<endpoint>` for `proxy_url`, with the same
+/// requirements as [`posture_connect_url`].
+pub fn posture_endpoint(proxy_url: &Url, endpoint: &str) -> Result<Url, MfaError> {
     let invalid = |reason: &str| MfaError::Other {
         message: format!("Refusing to send device posture to {proxy_url}: {reason}"),
     };
@@ -240,7 +291,7 @@ pub fn posture_connect_url(proxy_url: &Url) -> Result<Url, MfaError> {
         let path = format!("{}/", base.path());
         base.set_path(&path);
     }
-    base.join("api/v1/posture/connect")
+    base.join(&format!("api/v1/posture/{endpoint}"))
         .map_err(|err| MfaError::Other {
             message: format!("Failed to build the posture URL: {err}"),
         })

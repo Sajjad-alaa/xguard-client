@@ -155,6 +155,7 @@ export const TauriCommand = {
   AllActiveConnections: 'all_active_connections',
   DisconnectLocations: 'disconnect_locations',
   GetPostureData: 'get_posture_data',
+  GetPostureMonitors: 'get_posture_monitors',
   //Window
   SwapToFullView: 'swap_to_full_view',
   InitiateConfigureFactorScreen: 'initiate_configure_factor_screen',
@@ -343,6 +344,32 @@ export type LocationInfo = {
   posture_check_required: boolean;
   mfa_steps: MfaStep[];
   mfa_step_plan: MfaMethodValue[];
+};
+
+/** Continuous posture: `PostureMonitorState` in the proto. */
+export const PostureMonitorState = {
+  Unspecified: 0,
+  Starting: 1,
+  Compliant: 2,
+  NonCompliant: 3,
+  Quarantined: 4,
+  Unreachable: 5,
+  Stopped: 6,
+} as const;
+
+/** Continuous posture: the status of the background service's scan loop for a location. */
+export type PostureMonitorStatus = {
+  instance_id: string;
+  /** The location ID in Core (`LocationInfo.network_id`). */
+  location_id: number;
+  location_name: string;
+  state: number;
+  failed_checks: string[];
+  /** Unix seconds, 0 when none yet. */
+  last_report_at: number;
+  next_report_at: number;
+  interval_secs: number;
+  message: string;
 };
 
 export type LocationStats = {
