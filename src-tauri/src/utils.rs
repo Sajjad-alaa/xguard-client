@@ -706,6 +706,8 @@ pub(crate) async fn handle_connection_for_location(
     state
         .add_connection(location.id, &interface_name, ConnectionType::Location)
         .await;
+    // Continuous posture: the service re-checks the device while the session is up.
+    xguard_client_core::posture::monitor::app::start(&DB_POOL, &location, &interface_name).await;
 
     debug!("Sending event informing the frontend that a new connection has been created.");
     handle

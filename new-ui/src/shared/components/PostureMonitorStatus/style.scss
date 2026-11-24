@@ -1,0 +1,26 @@
+.posture-monitor-status {
+  display: flex;
+  flex-flow: column;
+  row-gap: var(--spacing-xs);
+  padding-top: var(--spacing-sm);
+
+  > .label {
+    font-weight: 600;
+  }
+
+  > .detail {
+    opacity: 0.8;
+  }
+
+  &.ok > .label {
+    color: var(--c-positive, inherit);
+  }
+
+  &.warning > .label {
+    color: var(--c-warning, inherit);
+  }
+
+  &.error > .label {
+    color: var(--c-critical, inherit);
+  }
+}

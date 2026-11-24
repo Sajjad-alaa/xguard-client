@@ -373,6 +373,11 @@ pub async fn disconnect(
             .map_err(tauri_err_to_app_err)?;
         debug!("Event emitted successfully");
         stop_log_watcher_task(&handle, &connection.interface_name)?;
+        if connection_type == ConnectionType::Location {
+            if let Ok(Some(location)) = Location::find_by_id(&*DB_POOL, location_id).await {
+                xguard_client_core::posture::monitor::app::stop(&DB_POOL, &location).await;
+            }
+        }
         reload_tray_menu(&handle).await;
         // Update tray icon to reflect connection state.
         configure_tray_icon(&handle).await?;
@@ -1525,6 +1530,14 @@ pub fn take_pending_add_instance(
 #[must_use]
 pub fn get_platform_header() -> String {
     construct_platform_header()
+}
+
+/// Continuous posture: the status of the scan loops (run by the background service), for the
+/// connection views. Shows status only; nothing here changes what is reported.
+#[tauri::command(async)]
+pub async fn get_posture_monitors()
+-> Result<Vec<xguard_client_proto::xguard::client::v1::PostureMonitorStatus>, Error> {
+    Ok(xguard_client_core::posture::monitor::app::statuses().await)
 }
 
 /// The posture facts this device would report: an attestation by the client, not proof.

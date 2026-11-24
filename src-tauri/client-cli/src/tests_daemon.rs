@@ -4,36 +4,38 @@ use std::{
     fs::remove_file,
     os::unix::net::UnixStream,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     thread::sleep,
     time::Duration,
 };
 
+use tempfile::{TempDir, tempdir};
+use tokio::{net::UnixListener, sync::mpsc, task::JoinHandle};
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tonic::{Request, Response, Status, transport::Server};
 use xguard_client_proto::xguard::client::v1::{
+    CreateInterfaceRequest, DeleteServiceLocationsRequest, InterfaceData,
+    ListPostureMonitorsResponse, ManagedInterfaceData, Peer, PostureMonitorRequest,
+    ReadInterfaceDataRequest, RemoveInterfaceRequest, SaveServiceLocationsRequest,
+    StopPostureMonitorRequest,
     desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
-    CreateInterfaceRequest, DeleteServiceLocationsRequest, InterfaceData, ManagedInterfaceData,
-    Peer, ReadInterfaceDataRequest, RemoveInterfaceRequest, SaveServiceLocationsRequest,
 };
 use xguard_core::{
+    ConnectionType,
     connection::active_state::active_state,
     database::{
+        DbPool,
         models::{
+            NoId,
             instance::{ClientTrafficPolicy, Instance, OpenIdProviderKind},
             location::{Location, LocationMfaMode, ServiceLocationMode},
-            NoId,
         },
-        DbPool,
     },
     mfa_contract::MfaContract,
     proto::client::v1::ListInterfacesResponse,
-    ConnectionType,
 };
-use tempfile::{tempdir, TempDir};
-use tokio::{net::UnixListener, sync::mpsc, task::JoinHandle};
-use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
-use tonic::{transport::Server, Request, Response, Status};
 
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const READY_POLL_ATTEMPTS: u32 = 50;
@@ -103,6 +105,26 @@ impl DesktopDaemonService for MockDaemon {
         Err(Status::unimplemented("not mocked"))
     }
 
+    async fn start_posture_monitor(
+        &self,
+        _req: Request<PostureMonitorRequest>,
+    ) -> Result<Response<()>, Status> {
+        Ok(Response::new(()))
+    }
+
+    async fn stop_posture_monitor(
+        &self,
+        _req: Request<StopPostureMonitorRequest>,
+    ) -> Result<Response<()>, Status> {
+        Ok(Response::new(()))
+    }
+
+    async fn list_posture_monitors(
+        &self,
+        _req: Request<()>,
+    ) -> Result<Response<ListPostureMonitorsResponse>, Status> {
+        Ok(Response::new(ListPostureMonitorsResponse::default()))
+    }
 
     async fn list_interfaces(
         &self,
