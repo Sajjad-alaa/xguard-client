@@ -8,7 +8,7 @@ async-stream = "0.3"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["cargo", "derive", "env"] }
-xguard_wireguard_rs = { git = "https://github.com/Sajjad-alaa/xguard-wireguard-rs.git", rev = "2b201e5272bc214c05bb912c72ec241a580e04eb", version = "0.12" }
+xguard_wireguard_rs = { git = "https://github.com/Sajjad-alaa/xguard-wireguard-rs.git", rev = "ac7a50f6a1064ab0af9dfefdf555dfe6e2246cdb", version = "0.12" }
 dirs-next = "2.0"
 futures-core = "0.3"
 futures-util = "0.3"
@@ -78,6 +78,7 @@ windows-sys = { version = "0.61", features = [
     # Named pipes (CreateNamedPipeW)
     "Win32_System_Pipes",
     # HANDLE & file functions
+    "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Threading",
     # Network address change notifications (NotifyAddrChange)

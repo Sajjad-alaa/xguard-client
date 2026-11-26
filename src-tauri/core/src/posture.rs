@@ -12,7 +12,7 @@
 use std::{net::IpAddr, sync::LazyLock, time::Duration};
 
 use chrono::Utc;
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use xguard_client_proto::xguard::client_types::{
     DevicePostureFacts, HardwareKeySignature, PostureConnectRequest, PostureConnectResponse,
     PostureOs, PostureProbeConfig,
@@ -20,8 +20,8 @@ use xguard_client_proto::xguard::client_types::{
 
 use crate::{
     database::{
+        models::{instance::Instance, location::Location, wireguard_keys::WireguardKeys, Id},
         DbPool,
-        models::{Id, instance::Instance, location::Location, wireguard_keys::WireguardKeys},
     },
     mfa::MfaError,
     proxy::construct_platform_header,
@@ -195,6 +195,7 @@ pub async fn collect_with_integrity(
         windows_av_products: enterprise.windows_av_products,
         catalog_version: enterprise.catalog_version,
         av_signature_age_days: enterprise.av_signature_age_days,
+        catalog_digest: enterprise.catalog_digest,
     };
     debug!("Collected device posture: {facts:?}");
     facts
@@ -460,8 +461,8 @@ pub async fn authorize_location(
 mod tests {
     use serde_json::json;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
         matchers::{body_partial_json, method, path},
+        Mock, MockServer, ResponseTemplate,
     };
 
     use super::*;

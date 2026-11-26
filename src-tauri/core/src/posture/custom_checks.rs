@@ -25,11 +25,115 @@ use super::probe_parse::{self, RunningProcess};
 
 const MAX_HASH_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PLIST_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const MAX_DETAIL_LEN: usize = 512;
 
+#[cfg(target_os = "macos")]
 fn cap_detail(s: impl Into<String>) -> String {
     let s = s.into();
     s.chars().take(MAX_DETAIL_LEN).collect()
+}
+
+/// Canonical lowercase probe ID matching Core's `CustomCheckCondition::canonical_probe_id`
+/// byte-for-byte (`cc_<16 hex chars>`).
+#[must_use]
+pub fn canonical_probe_id(check: &PostureCustomCheck) -> String {
+    let mut hasher = Sha256::new();
+    let kind_str = match PostureCustomCheckKind::try_from(check.kind).ok() {
+        Some(PostureCustomCheckKind::Process) => "process",
+        Some(PostureCustomCheckKind::FileExists) => "file_exists",
+        Some(PostureCustomCheckKind::FileHash) => "file_hash",
+        Some(PostureCustomCheckKind::FileVersion) => "file_version",
+        Some(PostureCustomCheckKind::Registry) => "registry",
+        Some(PostureCustomCheckKind::Service) => "service",
+        Some(PostureCustomCheckKind::Application) => "application",
+        Some(PostureCustomCheckKind::ConfigProfile) => "config_profile",
+        Some(PostureCustomCheckKind::Unspecified) | None => "",
+    };
+    hasher.update(kind_str.as_bytes());
+    let registry_op =
+        check
+            .registry_op
+            .and_then(|op| match PostureRegistryOperator::try_from(op).ok()? {
+                PostureRegistryOperator::Exists => Some("exists"),
+                PostureRegistryOperator::Equals => Some("equals"),
+                PostureRegistryOperator::Contains => Some("contains"),
+                PostureRegistryOperator::AtLeast => Some("at_least"),
+                PostureRegistryOperator::Unspecified => None,
+            });
+    let service_state =
+        check
+            .service_state
+            .and_then(|st| match PostureServiceState::try_from(st).ok()? {
+                PostureServiceState::Installed => Some("installed"),
+                PostureServiceState::Running => Some("running"),
+                PostureServiceState::Unspecified => None,
+            });
+    for field in [
+        check.name.as_deref(),
+        check.path.as_deref(),
+        check.signer.as_deref(),
+        check.sha256.as_deref(),
+        check.min_version.as_deref(),
+        check.registry_value_name.as_deref(),
+        registry_op,
+        check.registry_expected.as_deref(),
+        service_state,
+        check.profile_id.as_deref(),
+    ] {
+        hasher.update(b"\x1f");
+        if let Some(value) = field {
+            hasher.update(value.as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    format!("cc_{}", hex::encode(&digest[..8]))
+}
+
+/// Canonical lowercase hex SHA-256 digest of a slice of [`PostureCatalogProduct`] definitions
+/// matching Core's `catalog::catalog_digest` byte-for-byte.
+#[must_use]
+pub fn catalog_digest(products: &[PostureCatalogProduct]) -> String {
+    let mut sorted: Vec<&PostureCatalogProduct> = products.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    sorted.dedup_by(|a, b| a.id == b.id);
+
+    let mut hasher = Sha256::new();
+    for (idx, product) in sorted.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\x1e");
+        }
+        hasher.update(product.id.as_bytes());
+        for list in [
+            &product.process_names,
+            &product.service_names,
+            &product.install_paths,
+            &product.bundle_ids,
+            &product.package_names,
+            &product.linux_packages,
+        ] {
+            let mut items: Vec<&str> = list.iter().map(String::as_str).collect();
+            items.sort_unstable();
+            items.dedup();
+            hasher.update(b"\x1f");
+            for (j, item) in items.iter().enumerate() {
+                if j > 0 {
+                    hasher.update(b"\x1d");
+                }
+                hasher.update(item.as_bytes());
+            }
+        }
+        for opt in [
+            product.windows_signer.as_deref(),
+            product.macos_team_id.as_deref(),
+        ] {
+            hasher.update(b"\x1f");
+            if let Some(value) = opt {
+                hasher.update(value.as_bytes());
+            }
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Parses a dotted numeric version (`"10.0.22631"`) into up to 6 numeric components.
@@ -68,32 +172,153 @@ pub fn dotted_version_at_least(actual: &str, minimum: &str) -> Option<bool> {
     Some(true)
 }
 
+/// Returns `true` when running inside a privileged service account (`root` on Unix, `SYSTEM` on
+/// Windows) where per-user paths (`~/`, `$HOME/`, `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`)
+/// and `HKCU\` would resolve to the wrong profile/hive.
+#[must_use]
+pub fn is_service_context() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(windows)]
+    {
+        is_windows_local_system()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_local_system() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{
+            CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinLocalSystemSid,
+            SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let _guard = HandleGuard(token);
+
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 4096 {
+        return false;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+
+    let mut sys_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sys_sid_len = u32::try_from(sys_sid.len()).unwrap_or(68);
+    if unsafe {
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            std::ptr::null_mut(),
+            sys_sid.as_mut_ptr().cast(),
+            &mut sys_sid_len,
+        )
+    } == 0
+    {
+        return false;
+    }
+    unsafe { EqualSid(token_user.User.Sid, sys_sid.as_mut_ptr().cast()) != 0 }
+}
+
 /// Expands safe standard path prefixes (`%ProgramFiles%`, `%SystemRoot%`, `~`, `$HOME`) and
-/// rejects `..` traversal or non-absolute paths.
+/// rejects `..` traversal, UNC/device namespaces, non-absolute paths, and user-profile prefixes
+/// when running in a service context.
 #[must_use]
 pub fn expand_safe_path(raw: &str) -> Option<String> {
+    expand_safe_path_with_context(raw, is_service_context())
+}
+
+#[must_use]
+pub fn expand_safe_path_with_context(raw: &str, service_context: bool) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(char::is_control)
+        || has_disallowed_prefix(trimmed)
+    {
         return None;
     }
     if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }
 
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    let upper = trimmed.to_ascii_uppercase();
+    if service_context
+        && (trimmed.starts_with("~/")
+            || trimmed.starts_with("~\\")
+            || trimmed.starts_with("$HOME/")
+            || trimmed.starts_with("$HOME\\")
+            || upper.starts_with("%USERPROFILE%\\")
+            || upper.starts_with("%USERPROFILE%/")
+            || upper.starts_with("%LOCALAPPDATA%\\")
+            || upper.starts_with("%LOCALAPPDATA%/")
+            || upper.starts_with("%APPDATA%\\")
+            || upper.starts_with("%APPDATA%/"))
+    {
+        return None;
+    }
+
+    let expanded = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         let home = home_dir_string()?;
         join_clean(&home, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("$HOME/") {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("$HOME/")
+        .or_else(|| trimmed.strip_prefix("$HOME\\"))
+    {
         let home = home_dir_string()?;
         join_clean(&home, rest)
     } else {
         expand_windows_env_prefix(trimmed)
     };
 
-    if expanded.split(['/', '\\']).any(|seg| seg == "..") {
+    if expanded.split(['/', '\\']).any(|seg| seg == "..") || has_disallowed_prefix(&expanded) {
         return None;
     }
     is_absolute_clean(&expanded).then_some(expanded)
+}
+
+fn has_disallowed_prefix(path: &str) -> bool {
+    path.starts_with("\\\\")
+        || path.starts_with("//")
+        || path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+        || path.starts_with(r"\??\")
 }
 
 fn home_dir_string() -> Option<String> {
@@ -143,15 +368,17 @@ fn expand_windows_env_prefix(raw: &str) -> String {
 }
 
 fn is_absolute_clean(path: &str) -> bool {
+    if has_disallowed_prefix(path) {
+        return false;
+    }
     if path.starts_with('/') {
         return true;
     }
     let bytes = path.as_bytes();
-    (bytes.len() >= 3
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/'))
-        || path.starts_with("\\\\")
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// Decodes Windows Security Center `AntiVirusProduct.productState` DWORD into
@@ -298,11 +525,8 @@ pub fn parse_systemctl_units(output: &str) -> HashMap<String, bool> {
         let Some(_load) = cols.next() else { continue };
         let Some(active) = cols.next() else { continue };
         let sub = cols.next().unwrap_or_default();
-        let key = unit
-            .trim_end_matches(".service")
-            .to_ascii_lowercase();
-        let running = active.eq_ignore_ascii_case("active")
-            || sub.eq_ignore_ascii_case("running");
+        let key = unit.trim_end_matches(".service").to_ascii_lowercase();
+        let running = active.eq_ignore_ascii_case("active") || sub.eq_ignore_ascii_case("running");
         map.insert(key, running);
     }
     map
@@ -327,7 +551,8 @@ pub fn parse_dpkg_apps(output: &str) -> HashMap<String, String> {
     let mut apps = HashMap::new();
     for line in output.lines() {
         let mut parts = line.split('\t');
-        let (Some(pkg), Some(ver), Some(status)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(pkg), Some(ver), Some(status)) = (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
         if status.contains("installed") {
@@ -396,6 +621,7 @@ pub fn parse_windows_inventory(report: &str) -> WindowsInventory {
 }
 
 /// Evaluates a registry value comparison cleanly for unit tests and Windows Registry reader.
+/// Never echoes the underlying registry value back in `matched_detail`.
 #[must_use]
 pub fn eval_registry_match(
     actual: Option<&str>,
@@ -407,33 +633,72 @@ pub fn eval_registry_match(
     };
     match op {
         PostureRegistryOperator::Exists => match actual {
-            Some(val) => (PostureCheckOutcome::True, Some(cap_detail(val))),
+            Some(_) => (PostureCheckOutcome::True, None),
             None => (PostureCheckOutcome::False, None),
         },
         PostureRegistryOperator::Equals => match (actual, expected) {
             (Some(val), Some(exp)) if val.eq_ignore_ascii_case(exp.trim()) => {
-                (PostureCheckOutcome::True, Some(cap_detail(val)))
+                (PostureCheckOutcome::True, None)
             }
             (Some(_), _) | (None, _) => (PostureCheckOutcome::False, None),
         },
         PostureRegistryOperator::Contains => match (actual, expected) {
             (Some(val), Some(exp))
-                if val.to_ascii_lowercase().contains(&exp.trim().to_ascii_lowercase()) =>
+                if val
+                    .to_ascii_lowercase()
+                    .contains(&exp.trim().to_ascii_lowercase()) =>
             {
-                (PostureCheckOutcome::True, Some(cap_detail(val)))
+                (PostureCheckOutcome::True, None)
             }
             _ => (PostureCheckOutcome::False, None),
         },
         PostureRegistryOperator::AtLeast => match (actual, expected) {
-            (Some(val), Some(exp))
-                if dotted_version_at_least(val, exp) == Some(true) =>
-            {
-                (PostureCheckOutcome::True, Some(cap_detail(val)))
+            (Some(val), Some(exp)) if dotted_version_at_least(val, exp) == Some(true) => {
+                (PostureCheckOutcome::True, None)
             }
             (Some(_), _) | (None, _) => (PostureCheckOutcome::False, None),
         },
         PostureRegistryOperator::Unspecified => (PostureCheckOutcome::Unknown, None),
     }
+}
+
+enum SafeOpenError {
+    NotFound,
+    InvalidOrUnreadable,
+}
+
+fn open_regular_file_safe(path: &Path, max_bytes: u64) -> Result<fs::File, SafeOpenError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        };
+        opts.custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+        );
+    }
+    let file = opts.open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SafeOpenError::NotFound
+        } else {
+            SafeOpenError::InvalidOrUnreadable
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| SafeOpenError::InvalidOrUnreadable)?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return Err(SafeOpenError::InvalidOrUnreadable);
+    }
+    Ok(file)
 }
 
 /// Pure file-exists evaluator.
@@ -443,36 +708,41 @@ pub fn check_file_exists(raw_path: &str) -> (PostureCheckOutcome, Option<String>
         return (PostureCheckOutcome::Unknown, None);
     };
     if Path::new(&expanded).exists() {
-        (PostureCheckOutcome::True, Some(cap_detail(expanded)))
+        (PostureCheckOutcome::True, None)
     } else {
         (PostureCheckOutcome::False, None)
     }
 }
 
-/// Pure file SHA-256 evaluator (streams up to 64 MiB).
+/// Pure file SHA-256 evaluator (streams up to 64 MiB from a single verified regular-file handle).
 #[must_use]
-pub fn check_file_hash(raw_path: &str, expected_hex: &str) -> (PostureCheckOutcome, Option<String>) {
+pub fn check_file_hash(
+    raw_path: &str,
+    expected_hex: &str,
+) -> (PostureCheckOutcome, Option<String>) {
     let Some(expanded) = expand_safe_path(raw_path) else {
         return (PostureCheckOutcome::Unknown, None);
     };
     let path = Path::new(&expanded);
-    let Ok(meta) = fs::metadata(path) else {
-        return (PostureCheckOutcome::False, None);
+    let file = match open_regular_file_safe(path, MAX_HASH_FILE_BYTES) {
+        Ok(file) => file,
+        Err(SafeOpenError::NotFound) => return (PostureCheckOutcome::False, None),
+        Err(SafeOpenError::InvalidOrUnreadable) => return (PostureCheckOutcome::Unknown, None),
     };
-    if !meta.is_file() || meta.len() > MAX_HASH_FILE_BYTES {
-        return (PostureCheckOutcome::Unknown, None);
-    }
-    let Ok(mut file) = fs::File::open(path) else {
-        return (PostureCheckOutcome::Unknown, None);
-    };
+    let mut reader = file.take(MAX_HASH_FILE_BYTES + 1);
     let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
     let mut buf = [0u8; 8192];
     loop {
-        let Ok(n) = file.read(&mut buf) else {
+        let Ok(n) = reader.read(&mut buf) else {
             return (PostureCheckOutcome::Unknown, None);
         };
         if n == 0 {
             break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_HASH_FILE_BYTES {
+            return (PostureCheckOutcome::Unknown, None);
         }
         hasher.update(&buf[..n]);
     }
@@ -482,10 +752,7 @@ pub fn check_file_hash(raw_path: &str, expected_hex: &str) -> (PostureCheckOutco
         .map(|b| format!("{b:02x}"))
         .collect();
     if digest.eq_ignore_ascii_case(expected_hex.trim()) {
-        (
-            PostureCheckOutcome::True,
-            Some(cap_detail(format!("{expanded} ({digest})"))),
-        )
+        (PostureCheckOutcome::True, None)
     } else {
         (PostureCheckOutcome::False, None)
     }
@@ -493,14 +760,17 @@ pub fn check_file_hash(raw_path: &str, expected_hex: &str) -> (PostureCheckOutco
 
 /// Pure file version evaluator (reads PE `VS_FIXEDFILEINFO` on `.exe`/`.dll` or macOS `Info.plist`).
 #[must_use]
-pub fn check_file_version(raw_path: &str, min_version: &str) -> (PostureCheckOutcome, Option<String>) {
+pub fn check_file_version(
+    raw_path: &str,
+    min_version: &str,
+) -> (PostureCheckOutcome, Option<String>) {
     let Some(expanded) = expand_safe_path(raw_path) else {
         return (PostureCheckOutcome::Unknown, None);
     };
     let path = Path::new(&expanded);
-    if !path.exists() {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return (PostureCheckOutcome::False, None);
-    }
+    };
     // macOS bundle directory: `<app>.app/Contents/Info.plist`
     let plist_candidate = if path.is_dir() {
         let contents_plist = path.join("Contents").join("Info.plist");
@@ -510,6 +780,9 @@ pub fn check_file_version(raw_path: &str, min_version: &str) -> (PostureCheckOut
             let direct = path.join("Info.plist");
             direct.is_file().then_some(direct)
         }
+    } else if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        // Non-regular special files (FIFOs, sockets, device nodes) must never be opened.
+        return (PostureCheckOutcome::Unknown, None);
     } else if path.file_name().is_some_and(|n| n == "Info.plist") {
         Some(path.to_path_buf())
     } else {
@@ -524,7 +797,7 @@ pub fn check_file_version(raw_path: &str, min_version: &str) -> (PostureCheckOut
             return (PostureCheckOutcome::Unknown, None);
         };
         return match dotted_version_at_least(&ver, min_version) {
-            Some(true) => (PostureCheckOutcome::True, Some(cap_detail(ver))),
+            Some(true) => (PostureCheckOutcome::True, None),
             Some(false) => (PostureCheckOutcome::False, None),
             None => (PostureCheckOutcome::Unknown, None),
         };
@@ -537,16 +810,28 @@ pub fn check_file_version(raw_path: &str, min_version: &str) -> (PostureCheckOut
         return (PostureCheckOutcome::Unknown, None);
     };
     match dotted_version_at_least(&ver, min_version) {
-        Some(true) => (PostureCheckOutcome::True, Some(cap_detail(ver))),
+        Some(true) => (PostureCheckOutcome::True, None),
         Some(false) => (PostureCheckOutcome::False, None),
         None => (PostureCheckOutcome::Unknown, None),
     }
 }
 
 fn read_capped_bytes(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = open_regular_file_safe(path, cap).map_err(|err| match err {
+        SafeOpenError::NotFound => std::io::Error::from(std::io::ErrorKind::NotFound),
+        SafeOpenError::InvalidOrUnreadable => std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a bounded regular file",
+        ),
+    })?;
     let mut bytes = Vec::new();
-    file.take(cap).read_to_end(&mut bytes)?;
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeded size cap",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -555,8 +840,8 @@ fn read_windows_registry_value(key_path: &str, value_name: Option<&str>) -> Opti
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ,
-        REG_MULTI_SZ, REG_QWORD, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -566,6 +851,9 @@ fn read_windows_registry_value(key_path: &str, value_name: Option<&str>) -> Opti
     let (root, subkey): (HKEY, &str) = if let Some(rest) = key_path.strip_prefix("HKLM\\") {
         (HKEY_LOCAL_MACHINE, rest)
     } else if let Some(rest) = key_path.strip_prefix("HKCU\\") {
+        if is_service_context() {
+            return None;
+        }
         (HKEY_CURRENT_USER, rest)
     } else {
         return None;
@@ -657,13 +945,24 @@ pub(crate) async fn evaluate_custom_checks(
             tokio::join!(
                 super::collect::run_capped(
                     "/usr/bin/systemctl",
-                    &["list-units", "--type=service", "--all", "--no-pager", "--no-legend"],
+                    &[
+                        "list-units",
+                        "--type=service",
+                        "--all",
+                        "--no-pager",
+                        "--no-legend"
+                    ],
                     super::collect::COMMAND_TIMEOUT,
                     512 * 1024
                 ),
                 super::collect::run_capped(
                     "/usr/bin/systemctl",
-                    &["list-unit-files", "--type=service", "--no-pager", "--no-legend"],
+                    &[
+                        "list-unit-files",
+                        "--type=service",
+                        "--no-pager",
+                        "--no-legend"
+                    ],
                     super::collect::COMMAND_TIMEOUT,
                     512 * 1024
                 )
@@ -744,16 +1043,25 @@ pub(crate) async fn evaluate_custom_checks(
 
     let mut out = Vec::with_capacity(checks.len());
     for check in checks {
+        let expected_id = canonical_probe_id(check);
+        if !check.id.is_empty() && check.id != expected_id {
+            out.push(PostureCustomCheckResult {
+                id: expected_id,
+                outcome: PostureCheckOutcome::Unknown as i32,
+                matched_detail: None,
+            });
+            continue;
+        }
         let Ok(kind) = PostureCustomCheckKind::try_from(check.kind) else {
             out.push(PostureCustomCheckResult {
-                id: check.id.clone(),
+                id: expected_id,
                 outcome: PostureCheckOutcome::Unknown as i32,
                 matched_detail: None,
             });
             continue;
         };
 
-        let (outcome, detail) = match kind {
+        let (outcome, _detail) = match kind {
             PostureCustomCheckKind::Process => evaluate_process_check(check, processes).await,
             PostureCustomCheckKind::FileExists => {
                 let p = check.path.clone().unwrap_or_default();
@@ -776,10 +1084,15 @@ pub(crate) async fn evaluate_custom_checks(
                     .unwrap_or((PostureCheckOutcome::Unknown, None))
             }
             PostureCustomCheckKind::Registry => {
-                if !cfg!(windows) {
+                let key_path = check.path.clone().unwrap_or_default();
+                if !cfg!(windows)
+                    || (is_service_context()
+                        && key_path
+                            .get(..5)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("HKCU\\")))
+                {
                     (PostureCheckOutcome::Unknown, None)
                 } else {
-                    let key_path = check.path.clone().unwrap_or_default();
                     let val_name = check.registry_value_name.clone();
                     let op = check.registry_op.unwrap_or(1);
                     let expected = check.registry_expected.clone();
@@ -800,7 +1113,9 @@ pub(crate) async fn evaluate_custom_checks(
                 {
                     if let Some(inv) = win_inv.as_ref() {
                         match inv.services.get(&target_name) {
-                            Some(state) if installed_only || state.eq_ignore_ascii_case("Running") => {
+                            Some(state)
+                                if installed_only || state.eq_ignore_ascii_case("Running") =>
+                            {
                                 (PostureCheckOutcome::True, Some(cap_detail(state)))
                             }
                             _ => (PostureCheckOutcome::False, None),
@@ -816,10 +1131,7 @@ pub(crate) async fn evaluate_custom_checks(
                         let running = units.get(key).copied().unwrap_or(false);
                         let installed = units.contains_key(key) || files.contains(key);
                         if (installed_only && installed) || (!installed_only && running) {
-                            (
-                                PostureCheckOutcome::True,
-                                Some(cap_detail(if running { "running" } else { "installed" })),
-                            )
+                            (PostureCheckOutcome::True, None)
                         } else {
                             (PostureCheckOutcome::False, None)
                         }
@@ -831,10 +1143,9 @@ pub(crate) async fn evaluate_custom_checks(
                 {
                     if let Some(lc) = launchctl_map.as_ref() {
                         match lc.get(&target_name) {
-                            Some(&running) if installed_only || running => (
-                                PostureCheckOutcome::True,
-                                Some(cap_detail(if running { "running" } else { "installed" })),
-                            ),
+                            Some(&running) if installed_only || running => {
+                                (PostureCheckOutcome::True, None)
+                            }
                             _ => (PostureCheckOutcome::False, None),
                         }
                     } else {
@@ -858,7 +1169,7 @@ pub(crate) async fn evaluate_custom_checks(
                 #[cfg(windows)]
                 {
                     if let Some(inv) = win_inv.as_ref() {
-                        evaluate_app_map(&inv.apps, &target_name, min_ver, true)
+                        evaluate_app_map(&inv.apps, &target_name, min_ver)
                     } else {
                         (PostureCheckOutcome::Unknown, None)
                     }
@@ -866,7 +1177,7 @@ pub(crate) async fn evaluate_custom_checks(
                 #[cfg(target_os = "linux")]
                 {
                     if let Some(apps) = dpkg_out.as_ref().or(rpm_out.as_ref()) {
-                        evaluate_app_map(apps, &target_name, min_ver, false)
+                        evaluate_app_map(apps, &target_name, min_ver)
                     } else {
                         (PostureCheckOutcome::Unknown, None)
                     }
@@ -874,7 +1185,7 @@ pub(crate) async fn evaluate_custom_checks(
                 #[cfg(target_os = "macos")]
                 {
                     if let Some(apps) = mac_apps.as_ref() {
-                        evaluate_app_map(apps, &target_name, min_ver, false)
+                        evaluate_app_map(apps, &target_name, min_ver)
                     } else {
                         (PostureCheckOutcome::Unknown, None)
                     }
@@ -897,7 +1208,7 @@ pub(crate) async fn evaluate_custom_checks(
                         .to_ascii_lowercase();
                     if let Some(profs) = mac_profiles.as_ref() {
                         if profs.contains(&target_id) {
-                            (PostureCheckOutcome::True, Some(cap_detail(target_id)))
+                            (PostureCheckOutcome::True, None)
                         } else {
                             (PostureCheckOutcome::False, None)
                         }
@@ -915,9 +1226,9 @@ pub(crate) async fn evaluate_custom_checks(
         };
 
         out.push(PostureCustomCheckResult {
-            id: check.id.clone(),
+            id: expected_id,
             outcome: outcome as i32,
-            matched_detail: detail,
+            matched_detail: None,
         });
     }
     out
@@ -927,31 +1238,18 @@ fn evaluate_app_map(
     apps: &HashMap<String, String>,
     target: &str,
     min_version: Option<&str>,
-    substring_fallback: bool,
 ) -> (PostureCheckOutcome, Option<String>) {
-    let found = apps.get(target).or_else(|| {
-        substring_fallback.then(|| {
-            apps.iter()
-                .find(|(k, _)| k.contains(target))
-                .map(|(_, v)| v)
-        })?
-    });
-    let Some(actual_ver) = found else {
+    let Some(actual_ver) = apps.get(target) else {
         return (PostureCheckOutcome::False, None);
     };
     if let Some(min_v) = min_version {
         match dotted_version_at_least(actual_ver, min_v) {
-            Some(true) => (PostureCheckOutcome::True, Some(cap_detail(actual_ver))),
+            Some(true) => (PostureCheckOutcome::True, None),
             Some(false) => (PostureCheckOutcome::False, None),
             None => (PostureCheckOutcome::Unknown, None),
         }
     } else {
-        let detail = if actual_ver.is_empty() {
-            target.to_owned()
-        } else {
-            actual_ver.clone()
-        };
-        (PostureCheckOutcome::True, Some(cap_detail(detail)))
+        (PostureCheckOutcome::True, None)
     }
 }
 
@@ -989,12 +1287,17 @@ async fn evaluate_process_check(
     let Some(processes) = processes else {
         return (PostureCheckOutcome::Unknown, None);
     };
-    let expected_name = probe_parse::canonical_process_name(check.name.as_deref().unwrap_or_default());
+    let expected_name =
+        probe_parse::canonical_process_name(check.name.as_deref().unwrap_or_default());
     if expected_name.is_empty() {
         return (PostureCheckOutcome::Unknown, None);
     }
     let expected_path = check.path.as_deref().and_then(expand_safe_path);
-    let expected_signer = check.signer.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let expected_signer = check
+        .signer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let matched: Vec<&RunningProcess> = processes
         .iter()
@@ -1038,12 +1341,21 @@ async fn evaluate_process_check(
                     if let (Some(info), Some(verify)) = (info, verify) {
                         if verify.trim().is_empty() {
                             let parsed = probe_parse::codesign_info(&info);
-                            let ok = parsed.team_id.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(signer_req))
-                                || parsed.authorities.iter().any(|a| a.to_ascii_lowercase().contains(&signer_req.to_ascii_lowercase()));
+                            let ok = parsed
+                                .team_id
+                                .as_deref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case(signer_req))
+                                || parsed
+                                    .authorities
+                                    .iter()
+                                    .any(|a| a.eq_ignore_ascii_case(signer_req));
                             if ok {
                                 return (
                                     PostureCheckOutcome::True,
-                                    Some(cap_detail(format!("{exe_path} ({})", parsed.team_id.unwrap_or_else(|| signer_req.to_owned())))),
+                                    Some(cap_detail(format!(
+                                        "{exe_path} ({})",
+                                        parsed.team_id.unwrap_or_else(|| signer_req.to_owned())
+                                    ))),
                                 );
                             }
                         }
@@ -1065,11 +1377,8 @@ async fn evaluate_process_check(
         }
     }
 
-    let detail = matched[0]
-        .path
-        .clone()
-        .unwrap_or_else(|| matched[0].name.clone());
-    (PostureCheckOutcome::True, Some(cap_detail(detail)))
+    let _ = matched[0].name.as_str();
+    (PostureCheckOutcome::True, None)
 }
 
 /// Evaluates catalog products sent dynamically by Core beyond the built-in 6-agent table.
@@ -1171,10 +1480,12 @@ pub(crate) async fn collect_catalog_agent(
                     signer = parsed.team_id.clone();
                     signed = Some(
                         verify.trim().is_empty()
-                            && parsed.authorities.last().map(String::as_str) == Some("Apple Root CA")
-                            && product.macos_team_id.as_deref().is_some_and(|team| {
-                                parsed.team_id.as_deref() == Some(team)
-                            }),
+                            && parsed.authorities.last().map(String::as_str)
+                                == Some("Apple Root CA")
+                            && product
+                                .macos_team_id
+                                .as_deref()
+                                .is_some_and(|team| parsed.team_id.as_deref() == Some(team)),
                     );
                 }
             }
@@ -1207,7 +1518,8 @@ pub(crate) async fn collect_catalog_agent(
                 })
             });
             if let Some(bin_path) = proc_path {
-                (signed, signer) = verify_linux_catalog_binary(&bin_path, &product.linux_packages).await;
+                (signed, signer) =
+                    verify_linux_catalog_binary(&bin_path, &product.linux_packages).await;
             }
         }
         Some(xguard_client_proto::xguard::client_types::PostureEdrAgent {
@@ -1289,9 +1601,8 @@ async fn verify_linux_catalog_binary(
                 ]
                 .into_iter()
                 .any(|list_path| {
-                    fs::read_to_string(list_path).is_ok_and(|list| {
-                        list.lines().any(|line| line.trim() == bin_path)
-                    })
+                    fs::read_to_string(list_path)
+                        .is_ok_and(|list| list.lines().any(|line| line.trim() == bin_path))
                 })
         });
         let Some(owner) = owner else {
@@ -1346,15 +1657,49 @@ defender_sig_age=2\n";
 
     #[test]
     fn dotted_version_and_path_expansion_rules() {
-        assert_eq!(dotted_version_at_least("4.18.24090.11", "4.18.24000"), Some(true));
+        assert_eq!(
+            dotted_version_at_least("4.18.24090.11", "4.18.24000"),
+            Some(true)
+        );
         assert_eq!(dotted_version_at_least("4.18.1", "4.18.1.0"), Some(true));
         assert_eq!(dotted_version_at_least("4.17.9", "4.18"), Some(false));
 
         assert!(expand_safe_path("/etc/corp/../shadow").is_none());
         assert!(expand_safe_path("relative/path").is_none());
+        // UNC / device-namespace paths must be rejected.
+        for bad in [
+            r"\\server\share\file.exe",
+            "//server/share/file",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(expand_safe_path(bad).is_none(), "expected None for {bad:?}");
+        }
+        // User profile prefixes are rejected in service context, expanded in non-service context.
+        for user_path in [
+            "~/bin/agent",
+            r"~\agent.exe",
+            "$HOME/bin/agent",
+            r"%USERPROFILE%\agent.exe",
+            r"%LOCALAPPDATA%\Corp\agent.exe",
+            r"%APPDATA%\Corp\agent.exe",
+        ] {
+            assert!(
+                expand_safe_path_with_context(user_path, true).is_none(),
+                "expected None in service context for {user_path:?}"
+            );
+            assert!(
+                expand_safe_path_with_context(user_path, false).is_some(),
+                "expected Some in user context for {user_path:?}"
+            );
+        }
         let expanded = expand_safe_path("%ProgramFiles%\\Corp\\agent.exe").unwrap();
         assert!(expanded.contains("Corp\\agent.exe"));
-        assert_eq!(expand_safe_path("/usr/bin/falcon-sensor").as_deref(), Some("/usr/bin/falcon-sensor"));
+        assert_eq!(
+            expand_safe_path("/usr/bin/falcon-sensor").as_deref(),
+            Some("/usr/bin/falcon-sensor")
+        );
     }
 
     #[test]
@@ -1366,7 +1711,7 @@ defender_sig_age=2\n";
 
         let (outcome, detail) = check_file_exists(path_str);
         assert_eq!(outcome, PostureCheckOutcome::True);
-        assert!(detail.unwrap().contains("marker.txt"));
+        assert!(detail.is_none());
 
         let expected: String = Sha256::digest(b"xguard-posture")
             .iter()
@@ -1378,7 +1723,89 @@ defender_sig_age=2\n";
         assert_eq!(h_bad, PostureCheckOutcome::False);
 
         let missing = dir.path().join("missing.txt");
-        assert_eq!(check_file_exists(missing.to_str().unwrap()).0, PostureCheckOutcome::False);
+        assert_eq!(
+            check_file_exists(missing.to_str().unwrap()).0,
+            PostureCheckOutcome::False
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_does_not_hang_hash_or_version_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let fifo_str = fifo.to_str().unwrap();
+        assert_eq!(
+            check_file_hash(fifo_str, &"00".repeat(32)).0,
+            PostureCheckOutcome::Unknown
+        );
+        assert_eq!(
+            check_file_version(fifo_str, "1.0.0").0,
+            PostureCheckOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn canonical_probe_id_and_catalog_digest_match_core_vectors() {
+        let acme = PostureCatalogProduct {
+            id: "acme_edr".into(),
+            name: "Acme EDR".into(),
+            process_names: vec!["acmed".into(), "acme-agent".into(), "acmed".into()],
+            service_names: vec!["AcmeSvc".into()],
+            install_paths: vec![r"C:\Program Files\Acme".into()],
+            bundle_ids: vec!["com.acme.edr".into()],
+            package_names: vec!["com.acme.mobile".into()],
+            windows_signer: Some("Acme Security Inc.".into()),
+            macos_team_id: Some("TEAM123456".into()),
+            linux_packages: vec!["acme-edr".into()],
+        };
+        assert_eq!(
+            catalog_digest(&[acme]),
+            "cd06f58e89bffc7c5368e1804ed313aa9ed2b149d2fed26f6a9557f3816322df"
+        );
+
+        let check = PostureCustomCheck {
+            id: String::new(),
+            kind: PostureCustomCheckKind::FileExists as i32,
+            path: Some("/usr/bin/true".into()),
+            ..Default::default()
+        };
+        let pid = canonical_probe_id(&check);
+        assert!(pid.starts_with("cc_") && pid.len() == 19);
+    }
+
+    #[tokio::test]
+    async fn evaluate_custom_checks_rejects_spoofed_ids_and_strips_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("marker.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let mut real_check = PostureCustomCheck {
+            id: String::new(),
+            kind: PostureCustomCheckKind::FileExists as i32,
+            path: Some(file.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let expected_id = canonical_probe_id(&real_check);
+        real_check.id = expected_id.clone();
+
+        let spoofed = PostureCustomCheck {
+            id: "cc_0000000000000000".into(),
+            kind: PostureCustomCheckKind::FileExists as i32,
+            path: Some(file.to_str().unwrap().into()),
+            ..Default::default()
+        };
+
+        let results = evaluate_custom_checks(&[real_check, spoofed], None, None).await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, expected_id);
+        assert_eq!(results[0].outcome, PostureCheckOutcome::True as i32);
+        assert!(results[0].matched_detail.is_none());
+
+        assert_eq!(results[1].id, expected_id);
+        assert_eq!(results[1].outcome, PostureCheckOutcome::Unknown as i32);
+        assert!(results[1].matched_detail.is_none());
     }
 
     #[test]
@@ -1403,7 +1830,8 @@ defender_sig_age=2\n";
 
     #[test]
     fn os_inventory_and_registry_parsers() {
-        let launchd = "PID\tStatus\tLabel\n123\t0\tcom.crowdstrike.falcon.Agent\n-\t0\tcom.corp.stopped\n";
+        let launchd =
+            "PID\tStatus\tLabel\n123\t0\tcom.crowdstrike.falcon.Agent\n-\t0\tcom.corp.stopped\n";
         let lc = parse_launchctl_list(launchd);
         assert_eq!(lc.get("com.crowdstrike.falcon.agent"), Some(&true));
         assert_eq!(lc.get("com.corp.stopped"), Some(&false));
@@ -1417,21 +1845,59 @@ defender_sig_age=2\n";
         let unit_files = "falcon-sensor.service enabled\nclamav-daemon.service disabled\n";
         assert!(parse_systemctl_unit_files(unit_files).contains("clamav-daemon"));
 
-        let dpkg = "mdatp\t101.24072.0005\tinstall ok installed\nbadpkg\t1.0\tdeinstall ok config-files\n";
+        let dpkg =
+            "mdatp\t101.24072.0005\tinstall ok installed\nbadpkg\t1.0\tdeinstall ok config-files\n";
         let d_apps = parse_dpkg_apps(dpkg);
-        assert_eq!(d_apps.get("mdatp").map(String::as_str), Some("101.24072.0005"));
+        assert_eq!(
+            d_apps.get("mdatp").map(String::as_str),
+            Some("101.24072.0005")
+        );
         assert!(!d_apps.contains_key("badpkg"));
 
         let rpm = "falcon-sensor\t7.10.0\n";
-        assert_eq!(parse_rpm_apps(rpm).get("falcon-sensor").map(String::as_str), Some("7.10.0"));
+        assert_eq!(
+            parse_rpm_apps(rpm).get("falcon-sensor").map(String::as_str),
+            Some("7.10.0")
+        );
 
         let profiles = "_computerlevel[1] attribute: profileIdentifier: com.corp.mdm.edr\n";
         assert!(parse_macos_profiles(profiles).contains("com.corp.mdm.edr"));
 
-        assert_eq!(eval_registry_match(Some("1"), PostureRegistryOperator::Exists as i32, None).0, PostureCheckOutcome::True);
-        assert_eq!(eval_registry_match(Some("Corp"), PostureRegistryOperator::Equals as i32, Some("corp")).0, PostureCheckOutcome::True);
-        assert_eq!(eval_registry_match(Some("Version 10.2"), PostureRegistryOperator::Contains as i32, Some("10.2")).0, PostureCheckOutcome::True);
-        assert_eq!(eval_registry_match(Some("10.0.22631"), PostureRegistryOperator::AtLeast as i32, Some("10.0.19045")).0, PostureCheckOutcome::True);
-        assert_eq!(eval_registry_match(Some("10.0.18000"), PostureRegistryOperator::AtLeast as i32, Some("10.0.19045")).0, PostureCheckOutcome::False);
+        assert_eq!(
+            eval_registry_match(Some("1"), PostureRegistryOperator::Exists as i32, None),
+            (PostureCheckOutcome::True, None)
+        );
+        assert_eq!(
+            eval_registry_match(
+                Some("Corp"),
+                PostureRegistryOperator::Equals as i32,
+                Some("corp")
+            ),
+            (PostureCheckOutcome::True, None)
+        );
+        assert_eq!(
+            eval_registry_match(
+                Some("Version 10.2"),
+                PostureRegistryOperator::Contains as i32,
+                Some("10.2")
+            ),
+            (PostureCheckOutcome::True, None)
+        );
+        assert_eq!(
+            eval_registry_match(
+                Some("10.0.22631"),
+                PostureRegistryOperator::AtLeast as i32,
+                Some("10.0.19045")
+            ),
+            (PostureCheckOutcome::True, None)
+        );
+        assert_eq!(
+            eval_registry_match(
+                Some("10.0.18000"),
+                PostureRegistryOperator::AtLeast as i32,
+                Some("10.0.19045")
+            ),
+            (PostureCheckOutcome::False, None)
+        );
     }
 }

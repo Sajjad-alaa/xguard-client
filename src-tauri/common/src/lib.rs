@@ -113,6 +113,54 @@ pub fn dns_borrow(config: &Option<String>) -> (Vec<IpAddr>, Vec<&str>) {
     (dns, dns_search)
 }
 
+/// Whether `host` is a syntactically valid DNS hostname label sequence.
+#[must_use]
+pub fn valid_dns_host(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && !trimmed.starts_with('-')
+        && trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Validates and canonicalizes a comma-separated DNS list of IPs and/or hostnames.
+///
+/// Rejects oversized strings, control characters, whitespace inside entries, leading `-`, and
+/// invalid hostname labels to prevent `resolv.conf` / `resolvectl` / NRPT injection.
+pub fn validate_dns(dns: &str) -> Result<Option<String>, String> {
+    const MAX_LIST_LENGTH: usize = 2048;
+
+    if dns.bytes().any(|b| b.is_ascii_control()) {
+        return Err("contains control characters".to_owned());
+    }
+    let dns = dns.trim();
+    if dns.is_empty() {
+        return Ok(None);
+    }
+    if dns.len() > MAX_LIST_LENGTH {
+        return Err("too long".to_owned());
+    }
+    let mut entries = Vec::new();
+    for entry in dns.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry.parse::<IpAddr>().is_err() && !valid_dns_host(entry) {
+            return Err(format!("{entry:?} is not an IP or hostname"));
+        }
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(entries.join(",")))
+}
+
 /// Strips location name of all non-alphanumeric characters returning usable interface name.
 #[cfg(any(windows, target_os = "macos"))]
 #[must_use]
@@ -204,5 +252,27 @@ mod tests {
     fn test_interface_name_returns_wg_prefixed() {
         // The Linux variant searches for the next free `wgN` interface, ignoring the input name.
         assert!(get_interface_name("ignored").starts_with("wg"));
+    }
+
+    #[test]
+    fn test_validate_dns_accepts_valid_and_rejects_injection() {
+        assert_eq!(validate_dns("").unwrap(), None);
+        assert_eq!(validate_dns("  ").unwrap(), None);
+        assert_eq!(
+            validate_dns("10.0.0.53, corp.example.com ")
+                .unwrap()
+                .as_deref(),
+            Some("10.0.0.53,corp.example.com")
+        );
+        for bad in [
+            "10.0.0.53\nnameserver 6.6.6.6",
+            "corp.local\r\nsearch evil.com",
+            "-bad.example",
+            "foo bar.example",
+            "[bad]",
+            "a..b.com",
+        ] {
+            assert!(validate_dns(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

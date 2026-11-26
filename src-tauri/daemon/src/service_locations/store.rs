@@ -172,45 +172,8 @@ pub fn validate_endpoint(endpoint: &str) -> Result<String, StoreError> {
     Ok(endpoint.to_owned())
 }
 
-fn valid_dns_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > MAX_HOST_LENGTH || host.starts_with('-') {
-        return false;
-    }
-    let trimmed = host.strip_suffix('.').unwrap_or(host);
-    !trimmed.is_empty()
-        && trimmed.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
 pub(crate) fn validate_dns(dns: &str) -> Result<Option<String>, StoreError> {
-    let dns = dns.trim();
-    if dns.is_empty() {
-        return Ok(None);
-    }
-    if dns.len() > MAX_LIST_LENGTH {
-        return Err(invalid("dns", "too long"));
-    }
-    let mut entries = Vec::new();
-    for entry in dns.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        if entry.parse::<std::net::IpAddr>().is_err() && !valid_dns_host(entry) {
-            return Err(invalid(
-                "dns",
-                format!("{entry:?} is not an IP or hostname"),
-            ));
-        }
-        entries.push(entry);
-    }
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(entries.join(",")))
+    xguard_client_common::validate_dns(dns).map_err(|reason| invalid("dns", reason))
 }
 
 impl StoredInstance {

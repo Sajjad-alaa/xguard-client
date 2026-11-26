@@ -15,7 +15,7 @@ use xguard_client_proto::xguard::client_types::{
 use super::{
     collect::{run, run_capped},
     custom_checks,
-    probe_parse::{self, AGENTS, AgentIdentity, RunningProcess},
+    probe_parse::{self, AgentIdentity, RunningProcess, AGENTS},
 };
 
 /// Enterprise probe facts of this device.
@@ -36,6 +36,7 @@ pub(crate) struct EnterpriseFacts {
     pub windows_av_products: Vec<PostureWindowsAvStatus>,
     pub catalog_version: Option<String>,
     pub av_signature_age_days: Option<u32>,
+    pub catalog_digest: Option<String>,
 }
 
 impl EnterpriseFacts {
@@ -387,6 +388,9 @@ pub(crate) async fn enterprise_facts(
             }
         }
     }
+    if !probes.catalog_products.is_empty() {
+        facts.catalog_digest = Some(custom_checks::catalog_digest(&probes.catalog_products));
+    }
     facts.custom_check_results =
         custom_checks::evaluate_custom_checks(&probes.custom_checks, running.as_deref(), None)
             .await;
@@ -508,6 +512,9 @@ pub(crate) async fn enterprise_facts(
             }
         }
     }
+    if !probes.catalog_products.is_empty() {
+        facts.catalog_digest = Some(custom_checks::catalog_digest(&probes.catalog_products));
+    }
     facts.custom_check_results =
         custom_checks::evaluate_custom_checks(&probes.custom_checks, running.as_deref(), None)
             .await;
@@ -564,17 +571,16 @@ pub(crate) async fn enterprise_facts(
     let win_svcs = (!report.services.is_empty()).then_some(report.services.as_slice());
     for product in &probes.catalog_products {
         if !facts.edr_agents.iter().any(|a| a.id == product.id) {
-            if let Some(agent) = custom_checks::collect_catalog_agent(
-                product,
-                win_procs,
-                win_inv.as_ref(),
-                win_svcs,
-            )
-            .await
+            if let Some(agent) =
+                custom_checks::collect_catalog_agent(product, win_procs, win_inv.as_ref(), win_svcs)
+                    .await
             {
                 facts.edr_agents.push(agent);
             }
         }
+    }
+    if !probes.catalog_products.is_empty() {
+        facts.catalog_digest = Some(custom_checks::catalog_digest(&probes.catalog_products));
     }
     if probes.collect_windows_av_status {
         if let Some(raw) = windows_report {

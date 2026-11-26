@@ -1,7 +1,8 @@
 use std::sync::LazyLock;
 
-use xguard_client_proto::xguard::client::v1::desktop_daemon_service_client::DesktopDaemonServiceClient;
 use hyper_util::rt::TokioIo;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(unix)]
@@ -11,7 +12,15 @@ use tonic::transport::channel::{Channel, Endpoint};
 use tonic::transport::Uri;
 use tower::service_fn;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+use windows_sys::Win32::{
+    Foundation::{LocalFree, ERROR_PIPE_BUSY, HANDLE},
+    Security::{
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+        CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    },
+};
+use xguard_client_proto::xguard::client::v1::desktop_daemon_service_client::DesktopDaemonServiceClient;
 
 #[cfg(unix)]
 const DAEMON_SOCKET_PATH: &str = "/var/run/xguard.socket";
@@ -31,6 +40,67 @@ pub fn daemon_socket_path() -> String {
 }
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
+
+#[cfg(windows)]
+fn verify_pipe_owner(handle: HANDLE) -> std::io::Result<()> {
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+    if rc != 0 || owner_sid.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "failed to query named pipe owner SID",
+        ));
+    }
+
+    let is_well_known = |kind: i32| -> bool {
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut len = u32::try_from(sid.len()).unwrap_or(68);
+        if unsafe {
+            CreateWellKnownSid(
+                kind,
+                std::ptr::null_mut(),
+                sid.as_mut_ptr().cast(),
+                &mut len,
+            )
+        } == 0
+        {
+            return false;
+        }
+        unsafe { EqualSid(owner_sid, sid.as_mut_ptr().cast()) != 0 }
+    };
+
+    if is_well_known(WinLocalSystemSid) || is_well_known(WinBuiltinAdministratorsSid) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "named pipe is not owned by SYSTEM or Administrators",
+        ))
+    }
+}
 
 fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
     debug!("Setting up gRPC client");
@@ -72,6 +142,10 @@ fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
                     }
                 }
             };
+            verify_pipe_owner(client.as_raw_handle() as HANDLE).map_err(|err| {
+                error!("Refused connection to untrusted daemon named pipe: {err}");
+                err
+            })?;
             info!("Created windows gRPC client");
             Ok::<_, std::io::Error>(TokioIo::new(client))
         }));

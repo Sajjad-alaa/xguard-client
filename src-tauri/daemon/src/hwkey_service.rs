@@ -31,11 +31,11 @@ use tracing::{debug, info, warn};
 use url::Url;
 use xguard_client_core::posture::{
     hwkey::{
-        HwKeySigner, PlatformHwKeyStore, StartPurpose, backing_as_str, is_server_nonce,
+        backing_as_str, is_server_nonce,
         register::{self, RegisterOutcome},
-        sign_start,
+        sign_start, HwKeySigner, PlatformHwKeyStore, StartPurpose,
     },
-    monitor::{FactsSource, facts_digest},
+    monitor::{facts_digest, FactsSource},
     posture_endpoint, probe_store,
 };
 use xguard_client_proto::xguard::{
@@ -75,7 +75,10 @@ impl InstanceRegistry {
         let path = dir.join(REGISTRY_FILE);
         let entries = match fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|err| {
-                warn!("Ignoring the unreadable hardware key registry {}: {err}", path.display());
+                warn!(
+                    "Ignoring the unreadable hardware key registry {}: {err}",
+                    path.display()
+                );
                 HashMap::new()
             }),
             Err(_) => HashMap::new(),
@@ -129,16 +132,30 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// The process on the other end of the socket.
+/// The process on the other end of the socket or named pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub uid: u32,
     pub gid: u32,
     pub pid: Option<i32>,
+    pub is_admin: bool,
 }
 
 impl Peer {
-    /// The peer of a request on the service's Unix socket.
+    /// Whether the connected peer holds privileged administrator / root credentials.
+    #[must_use]
+    pub const fn is_privileged(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.uid == 0
+        }
+        #[cfg(not(unix))]
+        {
+            self.is_admin
+        }
+    }
+
+    /// The peer of a request on the service's local socket or named pipe.
     #[cfg(unix)]
     pub fn of<T>(request: &tonic::Request<T>) -> Option<Self> {
         let info = request
@@ -149,10 +166,26 @@ impl Peer {
             uid: cred.uid(),
             gid: cred.gid(),
             pid: cred.pid(),
+            is_admin: cred.uid() == 0,
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn of<T>(request: &tonic::Request<T>) -> Option<Self> {
+        let info = request
+            .extensions()
+            .get::<Option<crate::named_pipe::WindowsPeerInfo>>()
+            .copied()
+            .flatten()?;
+        Some(Self {
+            uid: if info.is_admin { 0 } else { 1000 },
+            gid: 0,
+            pid: i32::try_from(info.pid).ok(),
+            is_admin: info.is_admin,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn of<T>(_request: &tonic::Request<T>) -> Option<Self> {
         None
     }
@@ -250,35 +283,62 @@ pub fn authorize_peer(
         warn!("Refused {rpc}: the caller's credentials are unknown");
         return Err(Status::permission_denied("caller not allowed"));
     };
-    if peer.uid == 0 {
+    if peer.is_privileged() {
         return Ok(Some(peer));
     }
-    if let Some(gid) = group_gid {
-        if !peer_in_group(&peer, *gid) {
-            warn!(
-                "Refused {rpc} from uid {} (pid {:?}): not in the XGuard group",
+    #[cfg(unix)]
+    {
+        if let Some(gid) = group_gid {
+            if !peer_in_group(&peer, *gid) {
+                warn!(
+                    "Refused {rpc} from uid {} (pid {:?}): not in the XGuard group",
+                    peer.uid, peer.pid
+                );
+                return Err(Status::permission_denied("caller not allowed"));
+            }
+        }
+        if !manifest.is_empty() {
+            let integrity = peer_integrity(Some(&peer), manifest);
+            if integrity.executable_ok != Some(true) {
+                warn!(
+                    "Refused {rpc} from uid {} (pid {:?}): the caller is not an XGuard client \
+                     binary from this release",
+                    peer.uid, peer.pid
+                );
+                return Err(Status::permission_denied("caller not allowed"));
+            }
+        } else {
+            debug!(
+                "{rpc} from uid {} (pid {:?}); development build, executable not checked",
                 peer.uid, peer.pid
             );
-            return Err(Status::permission_denied("caller not allowed"));
         }
     }
-    if !manifest.is_empty() {
-        let integrity = peer_integrity(Some(&peer), manifest);
-        if integrity.executable_ok != Some(true) {
-            warn!(
-                "Refused {rpc} from uid {} (pid {:?}): the caller is not an XGuard client \
-                 binary from this release",
-                peer.uid, peer.pid
-            );
-            return Err(Status::permission_denied("caller not allowed"));
-        }
-    } else {
-        debug!(
-            "{rpc} from uid {} (pid {:?}); development build, executable not checked",
-            peer.uid, peer.pid
-        );
+    #[cfg(not(unix))]
+    {
+        let _ = (group_gid, manifest);
     }
     Ok(Some(peer))
+}
+
+/// Checks that the caller of an administrative RPC holds elevated privileges (root / SYSTEM /
+/// elevated Administrator) when peer enforcement is active.
+pub fn authorize_admin(
+    policy: &PeerPolicy,
+    peer: Option<Peer>,
+    manifest: &[(String, String)],
+    rpc: &str,
+) -> Result<Option<Peer>, Status> {
+    let peer = authorize_peer(policy, peer, manifest, rpc)?;
+    if matches!(policy, PeerPolicy::Enforce { .. })
+        && !peer.as_ref().is_some_and(Peer::is_privileged)
+    {
+        warn!("Refused {rpc}: administrator privileges required");
+        return Err(Status::permission_denied(
+            "administrator privileges required",
+        ));
+    }
+    Ok(peer)
 }
 
 fn invalid(message: &str) -> Status {
@@ -300,8 +360,16 @@ fn validate_instance(instance_id: &str) -> Result<(), Status> {
 fn validate_probes(probes: &PostureProbeConfig) -> Result<PostureProbeConfig, Status> {
     if probes.forbidden_processes.len() > MAX_PROBE_ENTRIES
         || probes.trusted_root_sha256.len() > MAX_PROBE_ENTRIES
+        || probes.custom_checks.len() > 100
+        || probes.catalog_products.len() > 64
     {
         return Err(invalid("posture probe config too large"));
+    }
+    for check in &probes.custom_checks {
+        let expected = xguard_client_core::posture::custom_checks::canonical_probe_id(check);
+        if !check.id.is_empty() && check.id != expected {
+            return Err(invalid("custom check ID does not match probe definition"));
+        }
     }
     Ok(probe_store::sanitize(probes))
 }
@@ -356,8 +424,7 @@ impl HwKeyService {
         if request.token.is_empty() || request.token.len() > MAX_TOKEN_LEN {
             return Err(invalid("invalid device token"));
         }
-        let proxy_url =
-            Url::parse(&request.proxy_url).map_err(|_| invalid("invalid proxy URL"))?;
+        let proxy_url = Url::parse(&request.proxy_url).map_err(|_| invalid("invalid proxy URL"))?;
         posture_endpoint(&proxy_url, "key/challenge").map_err(|err| invalid(&err.to_string()))?;
         if let Some(rotation) = &request.rotation {
             if !is_server_nonce(&rotation.nonce)
@@ -380,10 +447,21 @@ impl HwKeyService {
             fingerprint: key.fingerprint.clone(),
             backing: backing_as_str(key.backing).to_owned(),
         };
-        if request.rotation.is_none()
-            && self.registry.get(&request.instance_id).as_ref() == Some(&pinned)
-        {
-            return Ok(registered(&key.fingerprint, key.backing));
+        if let Some(existing) = self.registry.get(&request.instance_id) {
+            if existing.proxy_url != pinned.proxy_url
+                || existing.device_pubkey != pinned.device_pubkey
+            {
+                warn!(
+                    "Refused re-pinning instance {} to another proxy URL or device key",
+                    request.instance_id
+                );
+                return Err(Status::failed_precondition(
+                    "the instance is already registered with another proxy URL or device key",
+                ));
+            }
+            if request.rotation.is_none() && existing == pinned {
+                return Ok(registered(&key.fingerprint, key.backing));
+            }
         }
 
         let outcome = match request.rotation {
@@ -483,7 +561,7 @@ impl HwKeyService {
             return Err(invalid("invalid location ID"));
         }
         let entry = self.known_instance(&request.instance_id, None, None)?;
-        let facts = if request.collect_facts {
+        let mut facts = if request.collect_facts {
             let probes = validate_probes(&request.probes.unwrap_or_default())?;
             Some(apply_peer_integrity(
                 facts_source.collect(probes).await,
@@ -492,6 +570,11 @@ impl HwKeyService {
         } else {
             None
         };
+        if let Some(ref mut collected) = facts {
+            for res in &mut collected.custom_check_results {
+                res.matched_detail = None;
+            }
+        }
         let digest = facts.as_ref().map(facts_digest).unwrap_or_default();
         let signature = sign_start(
             &*self.store,
