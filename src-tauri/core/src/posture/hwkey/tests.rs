@@ -1,24 +1,30 @@
 use std::sync::{Arc, Mutex};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ring::{
     rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey},
+    signature::{
+        EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1,
+        ECDSA_P256_SHA256_FIXED_SIGNING,
+    },
 };
 use serde_json::json;
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
     matchers::{body_partial_json, method, path},
+    Mock, MockServer, ResponseTemplate,
 };
 
 use super::{
-    HwKeyError, HwKeySigner, P256_SPKI_HEADER, StartPurpose, connect_message, encode_der_ecdsa_sig,
-    encode_p256_spki, is_server_nonce,
+    connect_message, encode_der_ecdsa_sig, encode_p256_spki, is_server_nonce,
     linux_tpm::{LinuxTpmKeyStore, TpmTransport},
     mfa_start_message,
-    register::{RegisterOutcome, register_hardware_key, register_or_confirm, request_sign_challenge},
-    register_message, report_message, rotate_message, sign_start, software::SoftwareKeyStore,
-    spki_fingerprint, store, validate_signing_payload,
+    register::{
+        register_hardware_key, register_or_confirm, request_sign_challenge, RegisterOutcome,
+    },
+    register_message, report_message, rotate_message, sign_start,
+    software::SoftwareKeyStore,
+    spki_fingerprint, store, validate_signing_payload, HwKeyError, HwKeySigner, StartPurpose,
+    P256_SPKI_HEADER,
 };
 use xguard_client_proto::xguard::client_types::{HardwareKeyBacking, HardwareKeySignaturePurpose};
 
@@ -42,13 +48,19 @@ fn spki_and_software_roundtrip_verifies_with_ring() {
     assert_eq!(fp, key.fingerprint);
 
     let pk = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..]);
-    pk.verify(&msg, &sig_der).expect("ring signature must verify");
+    pk.verify(&msg, &sig_der)
+        .expect("ring signature must verify");
 }
 
 #[test]
 fn signing_prefix_allowlist_and_canonical_messages() {
     for good in [
-        register_message("pk", "n", xguard_client_proto::xguard::client_types::HardwareKeyBacking::Tpm, "fp"),
+        register_message(
+            "pk",
+            "n",
+            xguard_client_proto::xguard::client_types::HardwareKeyBacking::Tpm,
+            "fp",
+        ),
         report_message(1, "pk", "n", 2, "d"),
         connect_message(1, "pk", "n", "d"),
         mfa_start_message(1, "pk", "n", ""),
@@ -70,7 +82,14 @@ fn signing_prefix_allowlist_and_canonical_messages() {
         "xguard-posture-connect-v2\n5\nwg\nnn\ndig"
     );
     assert_eq!(
-        String::from_utf8(rotate_message("wg", "nn", "a", "b", HardwareKeyBacking::Tpm)).unwrap(),
+        String::from_utf8(rotate_message(
+            "wg",
+            "nn",
+            "a",
+            "b",
+            HardwareKeyBacking::Tpm
+        ))
+        .unwrap(),
         "xguard-hwkey-rotate-v1\nwg\nnn\na\nb\ntpm"
     );
     // The old client-timestamp messages are no longer signed.
@@ -112,7 +131,8 @@ impl MockTpmTransport {
     fn new() -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
         Self {
             kp,
             seen_commands: Mutex::new(Vec::new()),
@@ -251,6 +271,43 @@ fn tpm_wire_flow_extracts_spki_and_encodes_der_sig() {
     );
 }
 
+#[test]
+fn tpm_and_software_key_stores_enforce_max_instances_and_validate_ids() {
+    let tpm_dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTpmTransport::new());
+    struct SharedMock(Arc<MockTpmTransport>);
+    impl TpmTransport for SharedMock {
+        fn transmit(&self, command: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+            self.0.transmit(command)
+        }
+    }
+    let tpm_store =
+        LinuxTpmKeyStore::with_transport(tpm_dir.path().to_path_buf(), Box::new(SharedMock(mock)));
+    for i in 0..64 {
+        tpm_store.get_key(&format!("tpm-cap-{i:02}")).unwrap();
+    }
+    assert!(matches!(
+        tpm_store.get_key("tpm-cap-64"),
+        Err(HwKeyError::Storage(_))
+    ));
+    assert!(matches!(
+        tpm_store.get_key("../escape"),
+        Err(HwKeyError::InvalidInstanceId)
+    ));
+    // Already-created keys still load cleanly at the cap.
+    assert!(tpm_store.get_key("tpm-cap-00").is_ok());
+
+    let sw_dir = tempfile::tempdir().unwrap();
+    let sw_store = SoftwareKeyStore::new(sw_dir.path().to_path_buf());
+    for i in 0..64 {
+        sw_store.get_key(&format!("sw-cap-{i:02}")).unwrap();
+    }
+    assert!(matches!(
+        sw_store.get_key("sw-cap-64"),
+        Err(HwKeyError::Storage(_))
+    ));
+}
+
 #[tokio::test]
 async fn challenge_register_and_sqlite_persistence_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -262,7 +319,9 @@ async fn challenge_register_and_sqlite_persistence_roundtrip() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v1/posture/key/challenge"))
-        .and(body_partial_json(json!({"pubkey": "wg-pub", "token": "tok-1"})))
+        .and(body_partial_json(
+            json!({"pubkey": "wg-pub", "token": "tok-1"}),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "nonce": nonce('a'),
             "expires_in_secs": 300
@@ -304,10 +363,12 @@ async fn challenge_register_and_sqlite_persistence_roundtrip() {
         .execute(&db_pool)
         .await
         .unwrap();
-    sqlx::query(include_str!("../../../../migrations/20261126090000_add_instance_hardware_key.sql"))
-        .execute(&db_pool)
-        .await
-        .unwrap();
+    sqlx::query(include_str!(
+        "../../../../migrations/20261126090000_add_instance_hardware_key.sql"
+    ))
+    .execute(&db_pool)
+    .await
+    .unwrap();
     store::save(&db_pool, 1, &key.fingerprint, "software")
         .await
         .unwrap();
@@ -410,13 +471,23 @@ async fn register_or_confirm_proves_possession_when_already_registered() {
     let body: serde_json::Value = serde_json::from_slice(&rotate.body).unwrap();
     // Both signatures are by this key: over the rotation to itself, and the registration proof.
     let pk = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &key.spki_der[26..]);
-    let old_sig = BASE64.decode(body["old_key_signature"].as_str().unwrap()).unwrap();
+    let old_sig = BASE64
+        .decode(body["old_key_signature"].as_str().unwrap())
+        .unwrap();
     pk.verify(
-        &rotate_message("wg", &nonce('c'), &key.fingerprint, &key.fingerprint, key.backing),
+        &rotate_message(
+            "wg",
+            &nonce('c'),
+            &key.fingerprint,
+            &key.fingerprint,
+            key.backing,
+        ),
         &old_sig,
     )
     .unwrap();
-    let proof = BASE64.decode(body["proof_signature"].as_str().unwrap()).unwrap();
+    let proof = BASE64
+        .decode(body["proof_signature"].as_str().unwrap())
+        .unwrap();
     pk.verify(
         &register_message("wg", &nonce('c'), key.backing, &key.fingerprint),
         &proof,
@@ -501,8 +572,8 @@ async fn register_or_confirm_reports_conflicts_revocation_and_old_servers() {
 #[tokio::test]
 async fn no_user_level_fallback_when_the_service_is_unreachable() {
     use crate::database::models::{
-        NoId,
         instance::{ClientTrafficPolicy, Instance, OpenIdProviderKind},
+        NoId,
     };
     let dir = tempfile::tempdir().unwrap();
     // SAFETY: test-only override of the service socket, read when the channel connects.
@@ -536,9 +607,17 @@ async fn no_user_level_fallback_when_the_service_is_unreachable() {
     .save(&pool)
     .await
     .unwrap();
-    let before = super::legacy_user_key_dir().map(|d| std::fs::read_dir(d.join("software")).map(Iterator::count).unwrap_or(0));
+    let before = super::legacy_user_key_dir().map(|d| {
+        std::fs::read_dir(d.join("software"))
+            .map(Iterator::count)
+            .unwrap_or(0)
+    });
     assert!(!super::client::ensure_registered(&pool, &instance, "wg").await);
-    let after = super::legacy_user_key_dir().map(|d| std::fs::read_dir(d.join("software")).map(Iterator::count).unwrap_or(0));
+    let after = super::legacy_user_key_dir().map(|d| {
+        std::fs::read_dir(d.join("software"))
+            .map(Iterator::count)
+            .unwrap_or(0)
+    });
     assert_eq!(before, after);
     assert!(store::load(&pool, instance.id).await.is_none());
 }

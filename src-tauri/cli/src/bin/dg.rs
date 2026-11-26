@@ -1,14 +1,14 @@
 use std::{
     fmt,
-    fs::{OpenOptions, create_dir_all},
+    fs::{create_dir_all, OpenOptions},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
     time::Duration,
 };
 
-use clap::{Arg, Command, builder::FalseyValueParser, command, value_parser};
-use common::{dns_borrow, find_free_tcp_port, get_interface_name};
+use clap::{builder::FalseyValueParser, command, value_parser, Arg, Command};
+use common::{dns_borrow, find_free_tcp_port, get_interface_name, validate_dns};
 use proto::xguard::client_types::{
     Device, DeviceConfig, DeviceConfigResponse, EnrollmentStartRequest, EnrollmentStartResponse,
     InstanceInfo, InstanceInfoRequest, InstanceInfoResponse, NewDevice,
@@ -17,7 +17,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{signal, SignalKind};
 #[cfg(not(unix))]
 use tokio::time::sleep;
 use tokio::{select, signal::ctrl_c, sync::Notify, time::interval};
@@ -29,8 +29,8 @@ use xguard_wireguard_rs::Kernel;
 #[cfg(target_os = "macos")]
 use xguard_wireguard_rs::Userspace;
 use xguard_wireguard_rs::{
-    InterfaceConfiguration, WGApi, WireguardInterfaceApi, error::WireguardInterfaceError, key::Key,
-    net::IpAddrMask, peer::Peer,
+    error::WireguardInterfaceError, key::Key, net::IpAddrMask, peer::Peer, InterfaceConfiguration,
+    WGApi, WireguardInterfaceApi,
 };
 
 mod proto {
@@ -194,6 +194,8 @@ enum CliError {
     PollingUnsupported,
     #[error("Failed to save configuration at {0}: {1}")]
     ConfigSave(String, String),
+    #[error("Invalid configuration from XGuard: {0}")]
+    InvalidConfig(String),
     #[error("Failed to find free TCP port")]
     FreeTCPPort,
 }
@@ -203,29 +205,35 @@ async fn connect(config: CliConfig, ifname: String, trigger: Arc<Notify>) -> Res
     let network_name = config.device_config.network_name.clone();
     debug!("Connecting to network {network_name}.");
 
+    let sanitized_dns = match config.device_config.dns.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_dns(raw)
+            .map_err(|err| CliError::InvalidConfig(format!("invalid DNS config: {err}")))?,
+        _ => None,
+    };
+
+    let peer_key = Key::from_str(&config.device_config.pubkey)
+        .map_err(|err| CliError::InvalidConfig(format!("invalid peer public key: {err}")))?;
+    let mut peer = Peer::new(peer_key);
+    peer.set_endpoint(&config.device_config.endpoint)
+        .map_err(|err| CliError::InvalidConfig(format!("invalid peer endpoint: {err}")))?;
+    peer.persistent_keepalive_interval = Some(25);
+
     #[cfg(not(target_os = "macos"))]
-    let mut wgapi = WGApi::<Kernel>::new(ifname.clone()).expect("Failed to setup WireGuard API");
+    let mut wgapi = WGApi::<Kernel>::new(ifname.clone())?;
     #[cfg(target_os = "macos")]
-    let mut wgapi = WGApi::<Userspace>::new(ifname.clone()).expect("Failed to setup WireGuard API");
+    let mut wgapi = WGApi::<Userspace>::new(ifname.clone())?;
 
     // Create new interface.
     debug!("Creating new interface {ifname}");
-    wgapi
-        .create_interface()
-        .expect("Failed to create WireGuard interface");
+    wgapi.create_interface()?;
 
     debug!("Preparing DNS configuration for interface {ifname}");
     // We assume that every entry that can't be parsed as an IP address is a domain name.
-    let (dns, search_domains) = dns_borrow(&config.device_config.dns);
+    let (dns, search_domains) = dns_borrow(&sanitized_dns);
     debug!(
         "DNS configuration for interface {ifname}: DNS: {dns:?}, Search domains: \
         {search_domains:?}"
     );
-    let peer_key = Key::from_str(&config.device_config.pubkey).unwrap();
-
-    let mut peer = Peer::new(peer_key);
-    peer.set_endpoint(&config.device_config.endpoint).unwrap();
-    peer.persistent_keepalive_interval = Some(25);
     // TODO:
     // if let Some(psk) = preshared_key {
     //     debug!("Decoding location {location} preshared key.");
@@ -266,26 +274,32 @@ async fn connect(config: CliConfig, ifname: String, trigger: Arc<Notify>) -> Res
         .collect::<Vec<_>>();
     debug!("Parsed assigned IPs: {addresses:?}");
 
-    let mut config = InterfaceConfiguration {
+    let Some(port) = find_free_tcp_port() else {
+        let _ = wgapi.remove_interface();
+        return Err(CliError::FreeTCPPort);
+    };
+    let mut wg_config = InterfaceConfiguration {
         name: config.instance_info.name.clone(),
         prvkey: config.private_key.to_string(),
         addresses,
-        port: find_free_tcp_port().ok_or(CliError::FreeTCPPort)?,
+        port,
         peers: vec![peer.clone()],
         mtu: None,
         fwmark: None,
     };
-    normalize_allowed_ips(&mut config);
-    let configure_interface_result = wgapi.configure_interface(&config);
-
-    configure_interface_result.expect("Failed to configure WireGuard interface");
+    normalize_allowed_ips(&mut wg_config);
+    if let Err(err) = wgapi.configure_interface(&wg_config) {
+        let _ = wgapi.remove_interface();
+        return Err(err.into());
+    }
 
     #[cfg(not(windows))]
     {
         debug!("Configuring interface {ifname} routing");
-        wgapi
-            .configure_peer_routing(&config.peers)
-            .expect("Failed to configure routing for WireGuard interface");
+        if let Err(err) = wgapi.configure_peer_routing(&wg_config.peers) {
+            let _ = wgapi.remove_interface();
+            return Err(err.into());
+        }
     }
     if dns.is_empty() {
         debug!("No DNS configuration provided for interface {ifname}, skipping DNS configuration");
@@ -294,9 +308,16 @@ async fn connect(config: CliConfig, ifname: String, trigger: Arc<Notify>) -> Res
             "The following DNS servers will be set: {dns:?}, search domains: \
             {search_domains:?}"
         );
-        wgapi
-            .configure_dns(&dns, &search_domains)
-            .expect("Failed to configure DNS for WireGuard interface");
+        if let Err(err) = wgapi.configure_dns(&dns, &search_domains) {
+            #[cfg(not(windows))]
+            for peer in &wg_config.peers {
+                if let Some(ep) = peer.endpoint {
+                    let _ = wgapi.remove_endpoint_routing(&ep.to_string());
+                }
+            }
+            let _ = wgapi.remove_interface();
+            return Err(err.into());
+        }
     }
 
     debug!("Finished creating a new interface {ifname}");

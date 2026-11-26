@@ -1,8 +1,8 @@
 use std::{env, net::IpAddr, sync::LazyLock, time::Duration};
 
-use base64::{Engine, prelude::BASE64_STANDARD};
+use base64::{prelude::BASE64_STANDARD, Engine};
 use prost::Message;
-use reqwest::{Client, Response, Url, redirect::Policy};
+use reqwest::{redirect::Policy, Client, Response, Url};
 use serde::Serialize;
 use xguard_client_proto::xguard::client_types::ClientPlatformInfo;
 
@@ -49,6 +49,58 @@ pub fn validate_proxy_url(url: &Url) -> Result<(), &'static str> {
         Ok(())
     } else {
         Err("Proxy URL must use HTTPS (or http:// to localhost)")
+    }
+}
+
+/// Extracts the lowercase registrable domain (`eTLD+1` over common two-label public suffixes)
+/// for DNS hostnames. Returns `None` for single-label hosts or bare public suffixes.
+fn registrable_domain(host: &str) -> Option<String> {
+    const TWO_LABEL_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au",
+        "co.jp", "ne.jp", "or.jp", "com.br", "com.cn", "co.nz", "co.za", "co.in", "com.mx",
+        "com.sg", "com.hk", "com.tr", "com.tw", "com.ua", "com.pl", "com.ar", "co.kr", "co.il",
+        "co.id", "com.sa", "com.eg", "com.my", "com.ph", "com.vn", "com.ng", "com.pk",
+    ];
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_LABEL_SUFFIXES.contains(&last_two.as_str()) {
+        if labels.len() < 3 {
+            return None;
+        }
+        Some(format!("{}.{last_two}", labels[labels.len() - 3]))
+    } else {
+        Some(last_two)
+    }
+}
+
+/// Whether two proxy/instance URLs are both valid HTTP(S) endpoints belonging to the same
+/// registrable domain (or both loopback for local development/tests).
+#[must_use]
+pub fn same_registrable_domain(a: &Url, b: &Url) -> bool {
+    if validate_proxy_url(a).is_err() || validate_proxy_url(b).is_err() {
+        return false;
+    }
+    if is_loopback_proxy_url(a) && is_loopback_proxy_url(b) {
+        return true;
+    }
+    let (Some(host_a), Some(host_b)) = (a.host_str(), b.host_str()) else {
+        return false;
+    };
+    let norm_a = host_a.trim_end_matches('.').to_ascii_lowercase();
+    let norm_b = host_b.trim_end_matches('.').to_ascii_lowercase();
+    let is_ip_a =
+        norm_a.parse::<IpAddr>().is_ok() || (norm_a.starts_with('[') && norm_a.ends_with(']'));
+    let is_ip_b =
+        norm_b.parse::<IpAddr>().is_ok() || (norm_b.starts_with('[') && norm_b.ends_with(']'));
+    if is_ip_a || is_ip_b {
+        return is_ip_a && is_ip_b && norm_a == norm_b;
+    }
+    match (registrable_domain(&norm_a), registrable_domain(&norm_b)) {
+        (Some(ra), Some(rb)) => ra == rb,
+        _ => false,
     }
 }
 
@@ -161,12 +213,48 @@ mod tests {
             joined.as_str(),
             "https://proxy.example.com/edge/api/v1/test"
         );
-        assert!(
-            join_proxy_endpoint(
-                &Url::parse("http://proxy.example.com").unwrap(),
-                "api/v1/test"
-            )
-            .is_err()
-        );
+        assert!(join_proxy_endpoint(
+            &Url::parse("http://proxy.example.com").unwrap(),
+            "api/v1/test"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_same_registrable_domain() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(same_registrable_domain(
+            &u("https://edge.corp.example"),
+            &u("https://core.corp.example")
+        ));
+        assert!(same_registrable_domain(
+            &u("https://edge.corp.co.uk"),
+            &u("https://idp.corp.co.uk")
+        ));
+        assert!(same_registrable_domain(
+            &u("http://localhost:8000"),
+            &u("http://127.0.0.1:8080")
+        ));
+
+        assert!(!same_registrable_domain(
+            &u("https://a.co.uk"),
+            &u("https://b.co.uk")
+        ));
+        assert!(!same_registrable_domain(
+            &u("https://edge.corp.com"),
+            &u("https://login.microsoftonline.com")
+        ));
+        assert!(!same_registrable_domain(
+            &u("https://edge.corp.com"),
+            &u("https://corp.evil.com")
+        ));
+        assert!(!same_registrable_domain(
+            &u("https://co.uk"),
+            &u("https://co.uk")
+        ));
+        assert!(!same_registrable_domain(
+            &u("http://edge.corp.com"),
+            &u("https://core.corp.com")
+        ));
     }
 }

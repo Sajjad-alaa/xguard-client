@@ -1,5 +1,5 @@
 use std::{
-    os::windows::io::RawHandle,
+    os::windows::io::{AsRawHandle, RawHandle},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -11,18 +11,25 @@ use tokio::{
     net::windows::named_pipe::NamedPipeServer,
 };
 use tonic::transport::server::Connected;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        CreateWellKnownSid, EqualSid, GetTokenInformation, TokenElevation, TokenGroups, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     },
-    System::Pipes::{
-        CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    System::{
+        Pipes::{
+            CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+        },
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
     },
 };
 
@@ -33,8 +40,16 @@ pub(super) static PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
 /// - `NU` (Network logon) - denied
 /// - `SY` (LocalSystem) - full control
 /// - `BA` (Administrators) - full control
-/// - `BU` (Built-in Users) - read/write
-static SDDL: &str = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;BU)";
+/// - `IU` (Interactive Users) - read/write
+static SDDL: &str = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+/// Authenticated client metadata extracted from the Windows named pipe kernel object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsPeerInfo {
+    pub pid: u32,
+    pub is_admin: bool,
+    pub session_id: u32,
+}
 
 /// Tonic-compatible wrapper around a Windows named pipe server handle.
 pub(crate) struct TonicNamedPipeServer {
@@ -48,9 +63,149 @@ impl TonicNamedPipeServer {
 }
 
 impl Connected for TonicNamedPipeServer {
-    type ConnectInfo = ();
+    type ConnectInfo = Option<WindowsPeerInfo>;
 
-    fn connect_info(&self) -> Self::ConnectInfo {}
+    fn connect_info(&self) -> Self::ConnectInfo {
+        query_pipe_peer(self.inner.as_raw_handle() as HANDLE)
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn well_known_sid(kind: i32) -> Option<Vec<u8>> {
+    let mut sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut len = u32::try_from(sid.len()).ok()?;
+    let ok = unsafe {
+        CreateWellKnownSid(
+            kind,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    sid.truncate(len as usize);
+    Some(sid)
+}
+
+fn token_is_elevated_admin(token: HANDLE) -> bool {
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+
+    if let Some(mut sys_sid) = well_known_sid(WinLocalSystemSid) {
+        let mut needed = 0u32;
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        if needed > 0 && needed <= 4096 {
+            let mut buf = vec![0u8; needed as usize];
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                )
+            } != 0
+            {
+                let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+                if unsafe { EqualSid(user.User.Sid, sys_sid.as_mut_ptr().cast()) != 0 } {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(4),
+            &mut ret_len,
+        )
+    };
+    if ok == 0 || elevation.TokenIsElevated == 0 {
+        return false;
+    }
+
+    let Some(mut admins_sid) = well_known_sid(WinBuiltinAdministratorsSid) else {
+        return false;
+    };
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 65_536 {
+        return false;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let groups = unsafe { &*buf.as_ptr().cast::<TOKEN_GROUPS>() };
+    let slice =
+        unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize) };
+    slice.iter().any(|group| {
+        (group.Attributes & SE_GROUP_ENABLED) != 0
+            && unsafe { EqualSid(group.Sid, admins_sid.as_mut_ptr().cast()) != 0 }
+    })
+}
+
+fn query_pipe_peer(pipe: HANDLE) -> Option<WindowsPeerInfo> {
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
+        warn!("Failed to query named pipe client PID");
+        return None;
+    }
+    let mut session_id = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 {
+        warn!("Failed to query named pipe client session ID for pid {pid}");
+        return None;
+    }
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+        warn!("Failed to open named pipe client process {pid}");
+        return None;
+    }
+    let _proc_guard = HandleGuard(proc_handle);
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) } == 0 {
+        warn!("Failed to open token for named pipe client process {pid}");
+        return None;
+    }
+    let _token_guard = HandleGuard(token);
+
+    let is_admin = token_is_elevated_admin(token);
+    if !is_admin && session_id == 0 {
+        warn!("Rejected unprivileged session-0 named pipe client pid {pid}");
+        return None;
+    }
+    Some(WindowsPeerInfo {
+        pid,
+        is_admin,
+        session_id,
+    })
 }
 
 impl AsyncRead for TonicNamedPipeServer {

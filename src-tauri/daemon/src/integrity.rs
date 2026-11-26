@@ -19,13 +19,14 @@
 //!   `ptrace` by the same user), and the pid is checked shortly after the connection was made.
 //! - Windows and macOS: the caller is not checked (not implemented here).
 
+#[cfg(not(unix))]
+use std::time::{Duration, Instant, SystemTime};
 use std::{
     collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
-    time::SystemTime,
 };
 
 use sha2::{Digest, Sha256};
@@ -64,27 +65,85 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(unix)]
+type CacheKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+#[cfg(not(unix))]
 type CacheKey = (PathBuf, u64, Option<SystemTime>);
-static HASH_CACHE: LazyLock<Mutex<HashMap<CacheKey, String>>> =
+
+#[cfg(unix)]
+type CacheEntry = String;
+#[cfg(not(unix))]
+type CacheEntry = (Instant, String);
+
+static HASH_CACHE: LazyLock<Mutex<HashMap<CacheKey, CacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn sha256_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BINARY {
+fn open_for_hash(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_BINARY {
         return None;
     }
-    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Some(hash) = HASH_CACHE.lock().ok()?.get(&key) {
-        return Some(hash.clone());
-    }
-    let hash = hash_reader(fs::File::open(path).ok()?)?;
-    if let Ok(mut cache) = HASH_CACHE.lock() {
-        if cache.len() > 64 {
-            cache.clear();
+    Some((file, meta))
+}
+
+#[cfg(unix)]
+fn unix_cache_key(path: PathBuf, meta: &fs::Metadata) -> CacheKey {
+    use std::os::unix::fs::MetadataExt;
+    (
+        path,
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let (file, meta) = open_for_hash(path)?;
+    #[cfg(unix)]
+    {
+        let key = unix_cache_key(path.to_path_buf(), &meta);
+        if let Some(hash) = HASH_CACHE.lock().ok()?.get(&key) {
+            return Some(hash.clone());
         }
-        cache.insert(key, hash.clone());
+        let hash = hash_reader(file)?;
+        if let Ok(mut cache) = HASH_CACHE.lock() {
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(key, hash.clone());
+        }
+        Some(hash)
     }
-    Some(hash)
+    #[cfg(not(unix))]
+    {
+        const NON_UNIX_CACHE_TTL: Duration = Duration::from_secs(60);
+        let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+        if let Some((at, hash)) = HASH_CACHE.lock().ok()?.get(&key) {
+            if at.elapsed() < NON_UNIX_CACHE_TTL {
+                return Some(hash.clone());
+            }
+        }
+        let hash = hash_reader(file)?;
+        if let Ok(mut cache) = HASH_CACHE.lock() {
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(key, (Instant::now(), hash.clone()));
+        }
+        Some(hash)
+    }
 }
 
 /// Checks `manifest` against the files found in `dirs`: `None` without a manifest, otherwise
@@ -123,28 +182,33 @@ pub fn manifest() -> Vec<(String, String)> {
 }
 
 #[cfg(target_os = "linux")]
-type ExeKey = (u64, u64, u64, Option<SystemTime>);
+type ExeKey = (u64, u64, u64, i64, i64, i64, i64);
 #[cfg(target_os = "linux")]
 static EXE_CACHE: LazyLock<Mutex<HashMap<ExeKey, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// SHA-256 of the executable process `pid` runs (`/proc/<pid>/exe`: the file the process was
-/// started from, even if it was replaced or deleted since). Cached by device, inode, size and
-/// modification time.
+/// started from, even if it was replaced or deleted since). Cached by device, inode, size,
+/// modification time, and change time (`ctime`).
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn sha256_of_running_exe(pid: i32) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let path = PathBuf::from(format!("/proc/{pid}/exe"));
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BINARY {
-        return None;
-    }
-    let key = (meta.dev(), meta.ino(), meta.len(), meta.modified().ok());
+    let (file, meta) = open_for_hash(&path)?;
+    let key = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
     if let Some(hash) = EXE_CACHE.lock().ok()?.get(&key) {
         return Some(hash.clone());
     }
-    let hash = hash_reader(fs::File::open(&path).ok()?)?;
+    let hash = hash_reader(file)?;
     if let Ok(mut cache) = EXE_CACHE.lock() {
         if cache.len() > 64 {
             cache.clear();
@@ -256,6 +320,27 @@ mod tests {
         // Cached the second time, same answer.
         assert_eq!(sha256_of_running_exe(pid), expected);
         assert_eq!(sha256_of_running_exe(i32::MAX), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_detects_mtime_preserving_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("xguard-client");
+        fs::write(&bin, b"binary_v1").unwrap();
+        let orig_mtime = fs::metadata(&bin).unwrap().modified().unwrap();
+        let first_hash = sha256_file(&bin).unwrap();
+
+        // Wait briefly so the filesystem advances ctime, then overwrite with the exact same length
+        // and restore the original mtime.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let file = fs::OpenOptions::new().write(true).open(&bin).unwrap();
+        std::io::Write::write_all(&mut &file, b"binary_v2").unwrap();
+        file.set_modified(orig_mtime).unwrap();
+        drop(file);
+
+        let second_hash = sha256_file(&bin).unwrap();
+        assert_ne!(first_hash, second_hash);
     }
 
     #[test]

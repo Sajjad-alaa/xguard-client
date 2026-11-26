@@ -14,55 +14,53 @@ use xguard_client_core::connection::daemon_client::DAEMON_CLIENT;
 use xguard_client_core::{
     config_sync::forget_revision,
     connection::{
-        ConflictingConnection, ConnectionTarget,
-        active_connections::{ACTIVE_CONNECTIONS, find_connection, get_connection_id_by_type},
-        disconnect_interface,
+        active_connections::{find_connection, get_connection_id_by_type, ACTIVE_CONNECTIONS},
+        disconnect_interface, ConflictingConnection, ConnectionTarget,
     },
     enrollment::{self},
     instance_sync::apply_device_config,
     mfa::{self, MfaAuthSession},
     mfa_config::{self, AuthorizeProof, MfaConfigError, MfaConfigSession, SetupProof},
     mfa_contract::MfaContract,
-    provisioning::{ProvisioningConfig, mark_consumed},
+    provisioning::{mark_consumed, ProvisioningConfig},
     service_locations::{remove_service_locations, sync_service_locations},
     updates::{AppVersionInfo, UPDATE_CHECKER},
 };
 #[cfg(not(target_os = "macos"))]
 use xguard_client_proto::xguard::client::v1::RemoveInterfaceRequest;
 use xguard_client_proto::xguard::client_types::{
-    AdminInfo, CodeMfaSetupFinishResponse, CodeMfaSetupStartResponse, DeviceConfigResponse,
-    EnrollmentSettings, InitialUserInfo, InstanceInfo as ProtoInstanceInfo,
-    MfaConfigAuthorizeResponse, MfaFido2Assertion, MfaMethod, mfa_step_result,
+    mfa_step_result, AdminInfo, CodeMfaSetupFinishResponse, CodeMfaSetupStartResponse,
+    DeviceConfigResponse, EnrollmentSettings, InitialUserInfo, InstanceInfo as ProtoInstanceInfo,
+    MfaConfigAuthorizeResponse, MfaFido2Assertion, MfaMethod,
 };
 
 #[cfg(not(target_os = "macos"))]
 use crate::utils::execute_command;
 use crate::{
-    CommonConnection, CommonConnectionInfo, CommonLocationStats, ConnectionType,
     app_config::{AppConfig, AppConfigPatch},
     appstate::{AppState, Ceremony},
     database::{
-        DB_POOL,
         models::{
-            Id, NoId,
             connection::{ActiveConnection, Connection, ConnectionInfo},
-            instance::{Instance, InstanceInfo, mfa_contract_from_instance_info},
+            instance::{mfa_contract_from_instance_info, Instance, InstanceInfo},
             location::{Location, LocationMfaMethod, LocationMfaMode, LocationMfaStep},
             location_stats::LocationStats,
             tunnel::{Tunnel, TunnelConnection, TunnelConnectionInfo, TunnelStats},
             wireguard_keys::WireguardKeys,
+            Id, NoId,
         },
+        DB_POOL,
     },
     error::Error,
     events::{AddInstancePayload, EventKey, TunnelsDisabledPayload, TunnelsEnabledPayload},
-    fido2_window::{WindowLevelGuard, platform_context},
+    fido2_window::{platform_context, WindowLevelGuard},
     into_location,
     log_watcher::{
         global_log_watcher::{spawn_global_log_watcher_task, stop_global_log_watcher_task},
         service_log_watcher::stop_log_watcher_task,
     },
     proxy::construct_platform_header,
-    security_key::{self, Assertion, Fido2Error, PinPolicy, PlatformContext, pin_policy},
+    security_key::{self, pin_policy, Assertion, Fido2Error, PinPolicy, PlatformContext},
     tauri_err_to_app_err,
     tray::{configure_tray_icon, reload_tray_menu},
     utils::{
@@ -70,6 +68,7 @@ use crate::{
         handle_connection_for_location, handle_connection_for_tunnel,
     },
     wg_config::parse_wireguard_config,
+    CommonConnection, CommonConnectionInfo, CommonLocationStats, ConnectionType,
 };
 
 #[derive(Debug, Serialize, thiserror::Error)]
@@ -521,6 +520,28 @@ pub async fn save_device_config(
 
     let mut transaction = DB_POOL.begin().await?;
     let mut instance = Instance::from(instance_info);
+    let parsed_proxy = Url::parse(&instance.proxy_url)
+        .map_err(|err| Error::InvalidInput(format!("Invalid proxy URL: {err}")))?;
+    let parsed_instance = Url::parse(&instance.url)
+        .map_err(|err| Error::InvalidInput(format!("Invalid instance URL: {err}")))?;
+    xguard_client_core::proxy::validate_proxy_url(&parsed_proxy)
+        .map_err(|reason| Error::InvalidInput(format!("Invalid proxy URL: {reason}")))?;
+    xguard_client_core::proxy::validate_proxy_url(&parsed_instance)
+        .map_err(|reason| Error::InvalidInput(format!("Invalid instance URL: {reason}")))?;
+    if !xguard_client_core::proxy::same_registrable_domain(&parsed_instance, &parsed_proxy) {
+        return Err(Error::InvalidInput(
+            "Instance URL domain does not match the server URL domain.".into(),
+        )
+        .into());
+    }
+    if Instance::has_uuid_or_proxy_collision(&mut *transaction, &instance.uuid, &instance.proxy_url)
+        .await?
+    {
+        return Err(Error::InvalidInput(
+            "An instance with this ID or server URL is already configured.".into(),
+        )
+        .into());
+    }
     if response.token.is_some() {
         debug!(
             "The newly saved device config has a polling token, automatic configuration polling \
@@ -1542,15 +1563,15 @@ pub fn get_platform_header() -> String {
 /// Continuous posture: the status of the scan loops (run by the background service), for the
 /// connection views. Shows status only; nothing here changes what is reported.
 #[tauri::command(async)]
-pub async fn get_posture_monitors()
--> Result<Vec<xguard_client_proto::xguard::client::v1::PostureMonitorStatus>, Error> {
+pub async fn get_posture_monitors(
+) -> Result<Vec<xguard_client_proto::xguard::client::v1::PostureMonitorStatus>, Error> {
     Ok(xguard_client_core::posture::monitor::app::statuses().await)
 }
 
 /// The posture facts this device would report: an attestation by the client, not proof.
 #[tauri::command(async)]
-pub async fn get_posture_data()
--> Result<xguard_client_proto::xguard::client_types::DevicePostureFacts, Error> {
+pub async fn get_posture_data(
+) -> Result<xguard_client_proto::xguard::client_types::DevicePostureFacts, Error> {
     Ok(xguard_client_core::posture::collect().await)
 }
 
@@ -2656,10 +2677,16 @@ async fn run_fido2_mfa(
     result
 }
 
-/// The instance URL a security key is bound to: its domain is the relying party and its origin
-/// goes into the signed client data.
+/// The instance URL a security key is bound to: its domain is the relying party, its origin
+/// goes into the signed client data, and it must match the enrolled proxy's registrable domain.
 fn fido2_instance_url(instance: &Instance<Id>) -> Result<Url, String> {
-    Url::parse(&instance.url).map_err(|err| format!("Invalid instance URL: {err}"))
+    let instance_url =
+        Url::parse(&instance.url).map_err(|err| format!("Invalid instance URL: {err}"))?;
+    let proxy_url =
+        Url::parse(&instance.proxy_url).map_err(|err| format!("Invalid Edge URL: {err}"))?;
+    crate::security_key::protocol::RelyingParty::for_instance_with_proxy(&instance_url, &proxy_url)
+        .map_err(|err| err.to_string())?;
+    Ok(instance_url)
 }
 
 /// Starts FIDO2 verification in the background.
@@ -3127,8 +3154,7 @@ pub async fn mfa_config_setup_fido2(
         .await
         .map_err(|err| mfa_config_other(err.to_string()))?
         .ok_or_else(|| mfa_config_other("Instance not found"))?;
-    let instance_url = Url::parse(&instance.url)
-        .map_err(|err| mfa_config_other(format!("Invalid instance URL: {err}")))?;
+    let instance_url = fido2_instance_url(&instance).map_err(mfa_config_other)?;
 
     let started = mfa_config::mfa_config_setup_start(
         session.proxy_url.clone(),
@@ -3262,14 +3288,14 @@ pub async fn mfa_config_cancel(
 mod tests {
     use serde_json::json;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
     };
     use xguard_client_core::database::models::instance::MfaCapabilities;
     use xguard_client_proto::xguard::client_types::{
-        MfaAdvanced, MfaAwaitingExternal, MfaCompleted, MfaFido2Challenge, MfaFlowStartAccepted,
-        MfaFlowStartResponse, MfaFlowStepStartResponse, MfaStepResult, MfaStepStarted,
-        mfa_flow_start_response, mfa_step_started,
+        mfa_flow_start_response, mfa_step_started, MfaAdvanced, MfaAwaitingExternal, MfaCompleted,
+        MfaFido2Challenge, MfaFlowStartAccepted, MfaFlowStartResponse, MfaFlowStepStartResponse,
+        MfaStepResult, MfaStepStarted,
     };
 
     use super::*;
@@ -3679,10 +3705,9 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string()
-                .contains("FIDO2 requires the multi-step MFA contract")
-        );
+        assert!(err
+            .to_string()
+            .contains("FIDO2 requires the multi-step MFA contract"));
         server.verify().await;
     }
 
@@ -3791,10 +3816,9 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string()
-                .contains("The legacy MFA contract does not support step start")
-        );
+        assert!(err
+            .to_string()
+            .contains("The legacy MFA contract does not support step start"));
         server.verify().await;
     }
 

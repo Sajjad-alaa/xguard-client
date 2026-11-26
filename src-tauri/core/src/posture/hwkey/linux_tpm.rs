@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use xguard_client_proto::xguard::client_types::HardwareKeyBacking;
 
 use super::{
-    HwKeyError, HwKeyPublic, encode_der_ecdsa_sig, encode_p256_spki,
-    software::{SoftwareKeyStore, ensure_private_dir, write_private_file},
-    spki_fingerprint,
+    encode_der_ecdsa_sig, encode_p256_spki,
+    software::{ensure_private_dir, write_private_file, SoftwareKeyStore},
+    spki_fingerprint, HwKeyError, HwKeyPublic,
 };
 
 const TPM_DEVICE_PATH: &str = "/dev/tpmrm0";
@@ -178,7 +178,26 @@ impl LinuxTpmKeyStore {
         self.dir.join(format!("{digest}.tpm2"))
     }
 
+    fn count_stored_keys(&self) -> Result<usize, HwKeyError> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => {
+                return Err(HwKeyError::Storage(format!(
+                    "failed listing TPM key directory: {err}"
+                )));
+            }
+        };
+        Ok(entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tpm2"))
+            .count())
+    }
+
     fn load_or_create_tpm_key(&self, instance_id: &str) -> Result<SealedTpmKey, HwKeyError> {
+        const MAX_STORED_KEYS: usize = 64;
+
+        super::validate_instance_id(instance_id)?;
         let path = self.blob_path(instance_id);
         if path.exists() {
             let bytes = fs::read(&path)
@@ -191,6 +210,11 @@ impl LinuxTpmKeyStore {
             let bytes = fs::read(&path)
                 .map_err(|err| HwKeyError::Storage(format!("failed reading TPM blob: {err}")))?;
             return SealedTpmKey::decode(&bytes);
+        }
+        if self.count_stored_keys()? >= MAX_STORED_KEYS {
+            return Err(HwKeyError::Storage(
+                "maximum number of stored hardware keys reached".into(),
+            ));
         }
 
         let primary = create_primary(&*self.transport)?;
@@ -363,7 +387,7 @@ fn build_primary_public() -> Vec<u8> {
             | ATTR_DECRYPT,
     );
     push_u16(&mut tpmt, 0); // authPolicy empty
-    // TPMS_ECC_PARMS: AES-128-CFB symmetric, NULL scheme, NIST P-256 curve, NULL KDF
+                            // TPMS_ECC_PARMS: AES-128-CFB symmetric, NULL scheme, NIST P-256 curve, NULL KDF
     push_u16(&mut tpmt, TPM_ALG_AES);
     push_u16(&mut tpmt, 128);
     push_u16(&mut tpmt, TPM_ALG_CFB);
@@ -391,7 +415,7 @@ fn build_signing_public() -> Vec<u8> {
             | ATTR_SIGN_ENCRYPT,
     );
     push_u16(&mut tpmt, 0); // authPolicy empty
-    // TPMS_ECC_PARMS: NULL symmetric, ECDSA SHA-256 scheme, NIST P-256 curve, NULL KDF
+                            // TPMS_ECC_PARMS: NULL symmetric, ECDSA SHA-256 scheme, NIST P-256 curve, NULL KDF
     push_u16(&mut tpmt, TPM_ALG_NULL);
     push_u16(&mut tpmt, TPM_ALG_ECDSA);
     push_u16(&mut tpmt, TPM_ALG_SHA256);

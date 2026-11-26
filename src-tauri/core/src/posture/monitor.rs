@@ -25,7 +25,7 @@ use std::{
 use chrono::Utc;
 use prost::Message;
 use reqwest::{StatusCode, Url};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{select, sync::watch, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
@@ -38,9 +38,10 @@ use xguard_client_proto::xguard::{
 };
 
 use super::{
-    MAX_POSTURE_RESPONSE_BYTES, POSTURE_HTTP_CLIENT, POSTURE_REQUEST_TIMEOUT, collect_with,
-    hwkey::{HwKeySigner, report_message},
-    posture_endpoint, probe_store, read_limited,
+    collect_with,
+    hwkey::{report_message, HwKeySigner},
+    posture_endpoint, probe_store, read_limited, MAX_POSTURE_RESPONSE_BYTES, POSTURE_HTTP_CLIENT,
+    POSTURE_REQUEST_TIMEOUT,
 };
 use crate::{
     proxy::construct_platform_header,
@@ -153,21 +154,26 @@ where
 {
     let probes = probe_store::sanitize(&probes);
     let key = probes.encode_to_vec();
-    // Held while collecting, so monitors with identical probe inputs scan once.
-    let mut cache = FACTS_CACHE.lock().await;
-    if let Some((at, facts)) = cache.get(&key) {
-        if at.elapsed() < FACTS_CACHE_TTL {
-            let mut facts = facts.clone();
-            facts.collected_at = Utc::now().timestamp();
-            return facts;
+    {
+        let cache = FACTS_CACHE.lock().await;
+        if let Some((at, facts)) = cache.get(&key) {
+            if at.elapsed() < FACTS_CACHE_TTL {
+                let mut facts = facts.clone();
+                facts.collected_at = Utc::now().timestamp();
+                return facts;
+            }
         }
     }
-    cache.retain(|_, (at, _)| at.elapsed() < FACTS_CACHE_TTL);
-    if cache.len() >= 32 {
-        cache.clear();
-    }
+    // Never hold the global FACTS_CACHE lock across async subprocess/filesystem collection.
     let facts = collect_fn(probes).await;
-    cache.insert(key, (Instant::now(), facts.clone()));
+    {
+        let mut cache = FACTS_CACHE.lock().await;
+        cache.retain(|_, (at, _)| at.elapsed() < FACTS_CACHE_TTL);
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), facts.clone()));
+    }
     facts
 }
 
@@ -441,33 +447,33 @@ pub async fn run_monitor_with_signer(
         } else {
             server_digest.clone().unwrap_or_default()
         };
-        let (hardware_key_signature, hardware_key_fingerprint) = if let Some(signer) = signer.as_ref()
-        {
-            let effective_digest = if full {
-                local.as_str()
-            } else {
-                digest.as_str()
-            };
-            let payload = report_message(
-                target.location_id,
-                &target.pubkey,
-                &current.nonce,
-                sequence,
-                effective_digest,
-            );
-            match signer.sign(&target.instance_id, &payload).await {
-                Ok(sig) => (Some(sig.signature), Some(sig.fingerprint)),
-                Err(err) => {
-                    debug!(
-                        "Posture report hardware signature skipped for {}: {err}",
-                        target.location_name
-                    );
-                    (None, None)
+        let (hardware_key_signature, hardware_key_fingerprint) =
+            if let Some(signer) = signer.as_ref() {
+                let effective_digest = if full {
+                    local.as_str()
+                } else {
+                    digest.as_str()
+                };
+                let payload = report_message(
+                    target.location_id,
+                    &target.pubkey,
+                    &current.nonce,
+                    sequence,
+                    effective_digest,
+                );
+                match signer.sign(&target.instance_id, &payload).await {
+                    Ok(sig) => (Some(sig.signature), Some(sig.fingerprint)),
+                    Err(err) => {
+                        debug!(
+                            "Posture report hardware signature skipped for {}: {err}",
+                            target.location_name
+                        );
+                        (None, None)
+                    }
                 }
-            }
-        } else {
-            (None, None)
-        };
+            } else {
+                (None, None)
+            };
         let request = PostureReportRequest {
             location_id: target.location_id,
             pubkey: target.pubkey.clone(),
@@ -727,8 +733,8 @@ pub mod app {
     #[cfg(target_os = "macos")]
     use super::Monitors;
     use crate::database::{
+        models::{instance::Instance, location::Location, wireguard_keys::WireguardKeys, Id},
         DbPool,
-        models::{Id, instance::Instance, location::Location, wireguard_keys::WireguardKeys},
     };
 
     /// On macOS the service does not manage tunnels, so the app runs the monitors itself.

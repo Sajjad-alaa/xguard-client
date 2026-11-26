@@ -4429,7 +4429,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -7043,7 +7043,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9093,7 +9093,7 @@ dependencies = [
 [[package]]
 name = "xguard_wireguard_rs"
 version = "0.12.4"
-source = "git+https://github.com/Sajjad-alaa/xguard-wireguard-rs.git?rev=2b201e5272bc214c05bb912c72ec241a580e04eb#2b201e5272bc214c05bb912c72ec241a580e04eb"
+source = "git+https://github.com/Sajjad-alaa/xguard-wireguard-rs.git?rev=ac7a50f6a1064ab0af9dfefdf555dfe6e2246cdb#ac7a50f6a1064ab0af9dfefdf555dfe6e2246cdb"
 dependencies = [
  "base64 0.23.1",
  "ipnet",

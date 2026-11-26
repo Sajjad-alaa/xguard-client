@@ -59,7 +59,14 @@ objc2-foundation = "0.3"
 objc2-network-extension = "0.3"
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["net"] }
+nix = { workspace = true, features = ["net", "fs", "user"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

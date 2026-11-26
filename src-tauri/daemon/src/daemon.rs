@@ -11,34 +11,34 @@ use std::{
 use std::{fs, path::Path};
 
 #[cfg(target_os = "linux")]
-use nix::unistd::{Group, chown};
+use nix::unistd::{chown, Group};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(target_os = "linux")]
 use tokio::{
-    signal::unix::{SignalKind, signal},
+    signal::unix::{signal, SignalKind},
     sync::oneshot,
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::interval};
 #[cfg(unix)]
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{
-    Code, Response, Status,
-    codegen::tokio_stream::{Stream, wrappers::ReceiverStream},
+    codegen::tokio_stream::{wrappers::ReceiverStream, Stream},
     transport::Server,
+    Code, Response, Status,
 };
-use tracing::{Instrument, debug, error, info, info_span, warn};
+use tracing::{debug, error, info, info_span, warn, Instrument};
 use xguard_client_common::dns_borrow;
 use xguard_client_proto::{
     conversions::normalize_allowed_ips,
     xguard::client::v1::{
+        desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
         ClientIntegrityResponse, CreateInterfaceRequest, DeleteServiceLocationsRequest,
         GetHardwareKeyRequest, HardwareKeyInfo, InterfaceData, ListInterfacesResponse,
         ListPostureMonitorsResponse, ManagedInterfaceData, PostureMonitorRequest,
         ReadInterfaceDataRequest, RegisterHardwareKeyRequest, RegisterHardwareKeyResponse,
         RegisterHardwareKeyState, RemoveInterfaceRequest, SaveServiceLocationsRequest,
         SignDeviceStartRequest, SignDeviceStartResponse, StopPostureMonitorRequest,
-        desktop_daemon_service_server::{DesktopDaemonService, DesktopDaemonServiceServer},
     },
 };
 #[cfg(not(target_os = "macos"))]
@@ -46,16 +46,16 @@ use xguard_wireguard_rs::Kernel;
 #[cfg(target_os = "macos")]
 use xguard_wireguard_rs::Userspace;
 use xguard_wireguard_rs::{
-    InterfaceConfiguration, WGApi, WireguardInterfaceApi, error::WireguardInterfaceError,
+    error::WireguardInterfaceError, InterfaceConfiguration, WGApi, WireguardInterfaceApi,
 };
 
 #[cfg(windows)]
-use crate::named_pipe::{PIPE_NAME, get_named_pipe_server_stream};
+use crate::named_pipe::{get_named_pipe_server_stream, PIPE_NAME};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::service_locations::{
-    ServiceLocationManager, run_reconciler,
-    store::{Store, StoreError, StoredInstance, validate_dns, validate_instance_id},
-    wake_reconciler,
+    run_reconciler,
+    store::{validate_dns, validate_instance_id, Store, StoreError, StoredInstance},
+    wake_reconciler, ServiceLocationManager,
 };
 use url::Url;
 use xguard_client_core::posture::{
@@ -67,11 +67,12 @@ use xguard_client_proto::xguard::client_types::{
 };
 
 use crate::{
-    VERSION,
     config::Config,
     hwkey_service::{
-        HwKeyService, InstanceRegistry, Peer, PeerPolicy, authorize_peer, peer_integrity,
+        authorize_admin, authorize_peer, peer_integrity, HwKeyService, InstanceRegistry, Peer,
+        PeerPolicy,
     },
+    VERSION,
 };
 
 /// Starts the service-location reconciler; returns the manager the RPCs use.
@@ -178,7 +179,10 @@ pub(crate) struct DaemonService {
 
 impl Default for DaemonService {
     fn default() -> Self {
-        Self::with_key_dir(Duration::default(), xguard_client_core::posture::hwkey::daemon_key_dir())
+        Self::with_key_dir(
+            Duration::default(),
+            xguard_client_core::posture::hwkey::daemon_key_dir(),
+        )
     }
 }
 
@@ -223,6 +227,14 @@ impl DaemonService {
 
     fn authorize<T>(&self, request: &tonic::Request<T>, rpc: &str) -> Result<Option<Peer>, Status> {
         authorize_peer(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
+    }
+
+    fn authorize_admin<T>(
+        &self,
+        request: &tonic::Request<T>,
+        rpc: &str,
+    ) -> Result<Option<Peer>, Status> {
+        authorize_admin(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -392,6 +404,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<SaveServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
+        self.authorize_admin(&request, "SaveServiceLocations")?;
         let request = request.into_inner();
         let instance = StoredInstance::from_request(&request).map_err(|err| {
             warn!("Refused service locations from the app: {err}");
@@ -423,6 +436,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<DeleteServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
+        self.authorize_admin(&request, "DeleteServiceLocations")?;
         let instance_id = validate_instance_id(&request.into_inner().instance_id)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let Some(manager) = &self.service_locations else {
@@ -464,6 +478,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<CreateInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
+        self.authorize(&request, "CreateInterface")?;
         debug!("Received a request to create a new interface");
         let request = request.into_inner();
         let mut config: InterfaceConfiguration = request
@@ -539,6 +554,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<RemoveInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
+        self.authorize(&request, "RemoveInterface")?;
         debug!("Received a request to remove an interface");
         let request = request.into_inner();
         let ifname = request.interface_name;
@@ -598,6 +614,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<ReadInterfaceDataRequest>,
     ) -> Result<Response<Self::ReadInterfaceDataStream>, Status> {
+        self.authorize(&request, "ReadInterfaceData")?;
         let request = request.into_inner();
         let ifname = request.interface_name.clone();
         debug!(
@@ -834,6 +851,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<StopPostureMonitorRequest>,
     ) -> Result<Response<()>, Status> {
+        self.authorize(&request, "StopPostureMonitor")?;
         let request = request.into_inner();
         if self.posture.stop(&request.instance_id, request.location_id) {
             info!(
@@ -857,7 +875,8 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<GetHardwareKeyRequest>,
     ) -> Result<Response<HardwareKeyInfo>, Status> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        self.authorize(&request, "GetHardwareKey")?;
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         let instance_id = request.into_inner().instance_id;
         let hwkey = Arc::clone(&self.hwkey);
         let key = tokio::task::spawn_blocking(move || hwkey.get_key_sync(&instance_id))
@@ -893,9 +912,10 @@ impl DesktopDaemonService for DaemonService {
     ) -> Result<Response<SignDeviceStartResponse>, Status> {
         let peer = self.authorize(&request, "SignDeviceStart")?;
         let manifest = Arc::clone(&self.manifest);
-        let integrity = tokio::task::spawn_blocking(move || peer_integrity(peer.as_ref(), &manifest))
-            .await
-            .unwrap_or_default();
+        let integrity =
+            tokio::task::spawn_blocking(move || peer_integrity(peer.as_ref(), &manifest))
+                .await
+                .unwrap_or_default();
         self.keys
             .sign_start(request.into_inner(), &DaemonFacts, integrity)
             .await
@@ -1056,7 +1076,9 @@ pub(crate) async fn run_server(
     let stream = get_named_pipe_server_stream();
     let (service_locations, reconciler) = start_service_locations();
     let daemon_service = Arc::new(
-        DaemonService::new(&config).with_service_locations(Arc::clone(&service_locations)),
+        DaemonService::new(&config)
+            .with_service_locations(Arc::clone(&service_locations))
+            .with_peer_policy(PeerPolicy::Enforce { group_gid: None }),
     );
 
     info!("XGuard daemon version {VERSION} started, listening on named pipe {PIPE_NAME}");
@@ -1144,15 +1166,13 @@ mod tests {
         assert!(!format!("{list:?}").contains("polling-token"));
         // Removing the interface stops the monitor.
         service.posture.interface_removed("xg0");
-        assert!(
-            service
-                .list_posture_monitors(tonic::Request::new(()))
-                .await
-                .unwrap()
-                .into_inner()
-                .monitors
-                .is_empty()
-        );
+        assert!(service
+            .list_posture_monitors(tonic::Request::new(()))
+            .await
+            .unwrap()
+            .into_inner()
+            .monitors
+            .is_empty());
         service
             .start_posture_monitor(tonic::Request::new(posture_request("http://127.0.0.1:9")))
             .await
@@ -1248,11 +1268,14 @@ mod tests {
     }
 
     fn verify(spki: &[u8], message: &[u8], signature_b64: &str) {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         let der = BASE64.decode(signature_b64).unwrap();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &spki[26..])
-            .verify(message, &der)
-            .expect("signature over the service-built message");
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            &spki[26..],
+        )
+        .verify(message, &der)
+        .expect("signature over the service-built message");
     }
 
     #[tokio::test]
@@ -1281,7 +1304,11 @@ mod tests {
         for bad in [
             request(Purpose::KeyRotate, &nonce, 3),
             request(Purpose::Unspecified, &nonce, 3),
-            request(Purpose::MfaStart, "xguard-posture-report-v1\n1\npk\nnonce\n1\ndig", 3),
+            request(
+                Purpose::MfaStart,
+                "xguard-posture-report-v1\n1\npk\nnonce\n1\ndig",
+                3,
+            ),
             request(Purpose::MfaStart, "client-chosen-nonce-1234567890", 3),
             request(Purpose::MfaStart, &"A".repeat(64), 3),
             request(Purpose::MfaStart, &nonce, 0),
@@ -1305,7 +1332,12 @@ mod tests {
         let key = service.hwkey.get_key_sync(INSTANCE).unwrap();
         verify(
             &key.spki_der,
-            &xguard_client_core::posture::hwkey::mfa_start_message(3, "device-public-key", &nonce, ""),
+            &xguard_client_core::posture::hwkey::mfa_start_message(
+                3,
+                "device-public-key",
+                &nonce,
+                "",
+            ),
             &sig.signature,
         );
         // The old generic RPC is gone from the service definition entirely; the key store still
@@ -1367,8 +1399,8 @@ mod tests {
     #[tokio::test]
     async fn register_hardware_key_registers_and_pins_the_instance() {
         use wiremock::{
-            Mock, MockServer, ResponseTemplate,
             matchers::{body_partial_json, method, path},
+            Mock, MockServer, ResponseTemplate,
         };
         let dir = tempfile::tempdir().unwrap();
         let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
@@ -1376,7 +1408,9 @@ mod tests {
         let edge = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/posture/key/challenge"))
-            .and(body_partial_json(serde_json::json!({"pubkey": "device-public-key"})))
+            .and(body_partial_json(
+                serde_json::json!({"pubkey": "device-public-key"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "nonce": "c".repeat(64), "expires_in_secs": 300,
             })))
@@ -1458,10 +1492,12 @@ mod tests {
                 ..request.clone()
             },
             RegisterHardwareKeyRequest {
-                rotation: Some(xguard_client_proto::xguard::client::v1::HardwareKeyRotation {
-                    nonce: "short".into(),
-                    old_key_signature: "sig".into(),
-                }),
+                rotation: Some(
+                    xguard_client_proto::xguard::client::v1::HardwareKeyRotation {
+                        nonce: "short".into(),
+                        old_key_signature: "sig".into(),
+                    },
+                ),
                 ..request.clone()
             },
         ] {
@@ -1472,7 +1508,17 @@ mod tests {
             assert_eq!(err.code(), Code::InvalidArgument);
         }
         // A monitor for the pinned instance starts; for another URL (which the service cannot
-        // register: nothing listens there) it is refused.
+        // register: nothing listens there) it is refused. Also refuse silent re-pinning of an
+        // already-registered instance to a different proxy URL or device key.
+        let repin_err = service
+            .register_hardware_key(tonic::Request::new(RegisterHardwareKeyRequest {
+                proxy_url: "https://evil.example.com".into(),
+                ..request.clone()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(repin_err.code(), Code::FailedPrecondition);
+
         let monitor = |proxy_url: &str| PostureMonitorRequest {
             proxy_url: proxy_url.into(),
             ..posture_request(proxy_url)
@@ -1496,13 +1542,23 @@ mod tests {
         let enforce = PeerPolicy::Enforce {
             group_gid: Some(4242),
         };
-        let peer = |uid, gid, pid| Some(Peer { uid, gid, pid });
+        let peer = |uid, gid, pid| {
+            Some(Peer {
+                uid,
+                gid,
+                pid,
+                is_admin: uid == 0,
+            })
+        };
         // Tests calling the RPCs directly have no peer.
         assert!(authorize_peer(&PeerPolicy::Trusted, None, &[], "Rpc").is_ok());
         // The real socket always has one.
         assert!(authorize_peer(&enforce, None, &[], "Rpc").is_err());
         // Root is allowed.
         assert!(authorize_peer(&enforce, peer(0, 0, None), &[], "Rpc").is_ok());
+        // Admin policy requires root / elevated admin.
+        assert!(authorize_admin(&enforce, peer(0, 0, None), &[], "AdminRpc").is_ok());
+        assert!(authorize_admin(&enforce, peer(1000, 4242, None), &[], "AdminRpc").is_err());
         // Not in the group.
         assert!(authorize_peer(&enforce, peer(1000, 1000, None), &[], "Rpc").is_err());
         // In the group, development build (no manifest).
@@ -1510,7 +1566,9 @@ mod tests {
         // Release build: the caller's running executable must be in the manifest.
         let own_hash = crate::integrity::sha256_of_running_exe(own_pid).unwrap();
         let manifest = vec![("xguard-client".to_string(), own_hash)];
-        assert!(authorize_peer(&enforce, peer(1000, 4242, Some(own_pid)), &manifest, "Rpc").is_ok());
+        assert!(
+            authorize_peer(&enforce, peer(1000, 4242, Some(own_pid)), &manifest, "Rpc").is_ok()
+        );
         let other = vec![("xguard-client".to_string(), "0".repeat(64))];
         assert!(authorize_peer(&enforce, peer(1000, 4242, Some(own_pid)), &other, "Rpc").is_err());
         assert!(authorize_peer(&enforce, peer(1000, 4242, None), &other, "Rpc").is_err());
@@ -1518,5 +1576,87 @@ mod tests {
         let integrity = peer_integrity(peer(1000, 4242, Some(own_pid)).as_ref(), &other);
         assert_eq!(integrity.executable_ok, Some(false));
         assert_eq!(integrity.traced, Some(false));
+    }
+
+    #[tokio::test]
+    async fn sensitive_rpcs_reject_unauthorized_callers_under_enforced_policy() {
+        use xguard_client_proto::xguard::client_types::{
+            HardwareKeySignaturePurpose as Purpose, PostureCustomCheck, PostureCustomCheckKind,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf())
+            .with_peer_policy(PeerPolicy::Enforce {
+                group_gid: Some(4242),
+            });
+
+        let err = service
+            .save_service_locations(tonic::Request::new(SaveServiceLocationsRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let err = service
+            .delete_service_locations(tonic::Request::new(DeleteServiceLocationsRequest {
+                instance_id: INSTANCE.into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let err = service
+            .create_interface(tonic::Request::new(CreateInterfaceRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let err = service
+            .remove_interface(tonic::Request::new(RemoveInterfaceRequest {
+                interface_name: "wg0".into(),
+                endpoint: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let err = service
+            .stop_posture_monitor(tonic::Request::new(StopPostureMonitorRequest {
+                instance_id: INSTANCE.into(),
+                location_id: 1,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let err = service
+            .get_hardware_key(tonic::Request::new(GetHardwareKeyRequest {
+                instance_id: INSTANCE.into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // Spoofed custom check IDs must also be rejected during SignDeviceStart.
+        let trusted = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
+        pin(&trusted, "https://edge.example.com");
+        let err = trusted
+            .sign_device_start(tonic::Request::new(SignDeviceStartRequest {
+                instance_id: INSTANCE.into(),
+                location_id: 4,
+                purpose: Purpose::PostureConnect as i32,
+                nonce: "d".repeat(64),
+                collect_facts: true,
+                probes: Some(PostureProbeConfig {
+                    custom_checks: vec![PostureCustomCheck {
+                        id: "cc_0000000000000000".into(),
+                        kind: PostureCustomCheckKind::FileExists as i32,
+                        path: Some("/usr/bin/true".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
     }
 }

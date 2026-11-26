@@ -27,7 +27,7 @@ mod tests;
 
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use sha2::{Digest, Sha256};
 use xguard_client_proto::xguard::client_types::{
     HardwareKeyBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
@@ -96,8 +96,10 @@ pub struct HwKeySig {
 /// Validates an instance identifier before using it in key paths or daemon RPCs.
 pub fn validate_instance_id(instance_id: &str) -> Result<(), HwKeyError> {
     if instance_id.is_empty()
-        || instance_id.len() > 256
-        || instance_id.bytes().any(|b| b.is_ascii_control())
+        || instance_id.len() > 64
+        || !instance_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return Err(HwKeyError::InvalidInstanceId);
     }
@@ -143,7 +145,11 @@ fn encode_der_uint(buf: &mut Vec<u8>, scalar: &[u8]) {
         .map_or(&scalar[scalar.len().saturating_sub(1)..], |pos| {
             &scalar[pos..]
         });
-    let trimmed = if trimmed.is_empty() { &[0u8][..] } else { trimmed };
+    let trimmed = if trimmed.is_empty() {
+        &[0u8][..]
+    } else {
+        trimmed
+    };
     let needs_pad = (trimmed[0] & 0x80) != 0;
     let int_len = trimmed.len() + usize::from(needs_pad);
     buf.push(0x02);
@@ -254,7 +260,10 @@ pub fn rotate_message(
 /// Whether `nonce` looks like a Core-issued nonce (64 lowercase hex characters).
 #[must_use]
 pub fn is_server_nonce(nonce: &str) -> bool {
-    nonce.len() == SERVER_NONCE_LEN && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    nonce.len() == SERVER_NONCE_LEN
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// What a signed start request is for.
@@ -267,7 +276,13 @@ pub enum StartPurpose {
 impl StartPurpose {
     /// The canonical message for this purpose.
     #[must_use]
-    pub fn message(self, location_id: i64, device_pubkey: &str, nonce: &str, digest: &str) -> Vec<u8> {
+    pub fn message(
+        self,
+        location_id: i64,
+        device_pubkey: &str,
+        nonce: &str,
+        digest: &str,
+    ) -> Vec<u8> {
         match self {
             Self::PostureConnect => connect_message(location_id, device_pubkey, nonce, digest),
             Self::MfaStart => mfa_start_message(location_id, device_pubkey, nonce, digest),
@@ -422,11 +437,9 @@ impl HwKeySigner for PlatformHwKeyStore {
         let backend = Arc::clone(&self.backend);
         let id = instance_id.to_owned();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                PlatformHwKeyStore { backend }.get_key_sync(&id)
-            })
-            .await
-            .map_err(|err| HwKeyError::Crypto(format!("signing worker failed: {err}")))?
+            tokio::task::spawn_blocking(move || PlatformHwKeyStore { backend }.get_key_sync(&id))
+                .await
+                .map_err(|err| HwKeyError::Crypto(format!("signing worker failed: {err}")))?
         })
     }
 

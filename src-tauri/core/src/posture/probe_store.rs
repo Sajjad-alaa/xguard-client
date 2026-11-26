@@ -3,7 +3,7 @@
 //!
 //! Static SQL through the runtime query API: no offline query data needed.
 
-use sqlx::{SqliteExecutor, query, query_scalar};
+use sqlx::{query, query_scalar, SqliteExecutor};
 use xguard_client_proto::xguard::client_types::PostureProbeConfig;
 
 use crate::database::models::Id;
@@ -60,7 +60,11 @@ pub async fn save<'e, E: SqliteExecutor<'e>>(
     config: Option<&PostureProbeConfig>,
 ) -> sqlx::Result<()> {
     let config = config.map(sanitize).filter(|config| {
-        !config.forbidden_processes.is_empty() || !config.trusted_root_sha256.is_empty()
+        !config.forbidden_processes.is_empty()
+            || !config.trusted_root_sha256.is_empty()
+            || !config.custom_checks.is_empty()
+            || !config.catalog_products.is_empty()
+            || config.collect_windows_av_status
     });
     match config {
         Some(config) => {
@@ -134,5 +138,57 @@ mod tests {
         });
         assert_eq!(config.forbidden_processes, ["ngrok"]);
         assert_eq!(config.trusted_root_sha256, ["ab".repeat(32)]);
+    }
+
+    #[tokio::test]
+    async fn save_persists_custom_checks_catalog_and_windows_av_status() {
+        use xguard_client_proto::xguard::client_types::{
+            PostureCatalogProduct, PostureCustomCheck, PostureCustomCheckKind,
+        };
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE location_posture_probes (location_id INTEGER PRIMARY KEY, config TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let only_custom = PostureProbeConfig {
+            custom_checks: vec![PostureCustomCheck {
+                id: "cc_0123456789abcdef".into(),
+                kind: PostureCustomCheckKind::FileExists as i32,
+                path: Some("/usr/bin/true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save(&pool, 1, Some(&only_custom)).await.unwrap();
+        assert_eq!(load(&pool, 1).await.custom_checks.len(), 1);
+
+        let only_catalog = PostureProbeConfig {
+            catalog_products: vec![PostureCatalogProduct {
+                id: "bitdefender".into(),
+                name: "Bitdefender".into(),
+                process_names: vec!["bdagent".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save(&pool, 2, Some(&only_catalog)).await.unwrap();
+        assert_eq!(load(&pool, 2).await.catalog_products.len(), 1);
+
+        let only_win_av = PostureProbeConfig {
+            collect_windows_av_status: true,
+            ..Default::default()
+        };
+        save(&pool, 3, Some(&only_win_av)).await.unwrap();
+        assert!(load(&pool, 3).await.collect_windows_av_status);
+
+        // Truly empty config still deletes the row.
+        save(&pool, 3, Some(&PostureProbeConfig::default()))
+            .await
+            .unwrap();
+        assert!(!load(&pool, 3).await.collect_windows_av_status);
     }
 }
