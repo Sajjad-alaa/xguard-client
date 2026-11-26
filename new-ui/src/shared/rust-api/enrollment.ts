@@ -83,18 +83,36 @@ export const enrollmentCreateDevice = async (
   }
 };
 
+const urlOrigin = (raw: string): string => {
+  try {
+    return new URL(raw.trim()).origin.toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, '').toLowerCase();
+  }
+};
+
 export const enrollmentAddInstance = async (
   values: AddInstanceRequest,
 ): Promise<AddInstanceResult> => {
   let sessionId: string | undefined;
   let handOffSession = false;
   try {
-    const startResult = await api.enrollmentStart(values.url.trim(), values.token.trim());
+    const submittedUrl = values.url.trim();
+    const startResult = await api.enrollmentStart(submittedUrl, values.token.trim());
     sessionId = startResult.session_id;
 
     const instances = await getInstances();
-    const existing = instances.find((i) => i.uuid === startResult.instance.id);
+    const submittedOrigin = urlOrigin(submittedUrl);
+    const existing = instances.find(
+      (i) => i.uuid.toLowerCase() === startResult.instance.id.toLowerCase(),
+    );
     if (existing) {
+      if (urlOrigin(existing.proxy_url) !== submittedOrigin) {
+        return {
+          error: 'An instance with this ID is already enrolled under a different server URL.',
+          errorKind: 'server',
+        };
+      }
       try {
         const netInfo = await api.enrollmentNetworkInfo(
           startResult.session_id,
@@ -109,6 +127,11 @@ export const enrollmentAddInstance = async (
         if (!isDeviceNotFound(e)) throw e;
         await api.deleteInstance(existing.id);
       }
+    } else if (instances.some((i) => urlOrigin(i.proxy_url) === submittedOrigin)) {
+      return {
+        error: 'An instance for this server URL is already enrolled.',
+        errorKind: 'server',
+      };
     }
 
     // The server refuses to create a device for this token; say why before trying.

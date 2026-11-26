@@ -1,9 +1,9 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{SqliteExecutor, prelude::Type, query, query_as, query_scalar, types::Json};
+use sqlx::{prelude::Type, query, query_as, query_scalar, types::Json, SqliteExecutor};
 
-use super::{Id, NoId, location::LocationMfaMethod};
+use super::{location::LocationMfaMethod, Id, NoId};
 use crate::{
     mfa_contract::MfaContract,
     proto::{self, client_types::OpenIdProviderKind as ProtoOpenIdProviderKind},
@@ -350,6 +350,34 @@ impl Instance<Id> {
         }
         Ok(())
     }
+
+    /// Returns `true` if any existing instance already uses `uuid` (case-insensitive) or the same
+    /// normalized `proxy_url` origin. Uses runtime queries so `SQLX_OFFLINE=true` stays green.
+    pub async fn has_uuid_or_proxy_collision<'e, E>(
+        executor: E,
+        uuid: &str,
+        proxy_url: &str,
+    ) -> Result<bool, sqlx::Error>
+    where
+        E: SqliteExecutor<'e>,
+    {
+        fn normalized_origin(raw: &str) -> String {
+            let trimmed = raw.trim();
+            reqwest::Url::parse(trimmed).map_or_else(
+                |_| trimmed.trim_end_matches('/').to_ascii_lowercase(),
+                |url| url.origin().ascii_serialization().to_ascii_lowercase(),
+            )
+        }
+
+        let target_origin = normalized_origin(proxy_url);
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT uuid, proxy_url FROM instance")
+            .fetch_all(executor)
+            .await?;
+        Ok(rows.into_iter().any(|(existing_uuid, existing_proxy)| {
+            existing_uuid.eq_ignore_ascii_case(uuid)
+                || normalized_origin(&existing_proxy) == target_origin
+        }))
+    }
 }
 
 // This compares proto::InstanceInfo, not to be confused with regular InstanceInfo defined below
@@ -587,12 +615,10 @@ mod tests {
         assert_eq!(by_name.id, instance.id);
 
         instance.delete(&pool).await.unwrap();
-        assert!(
-            Instance::find_by_id(&pool, instance.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(Instance::find_by_id(&pool, instance.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[sqlx::test(migrations = "../migrations")]
@@ -1131,5 +1157,35 @@ mod tests {
         let instance = new_instance();
         let json = serde_json::to_value(&instance).expect("instance serializes");
         assert!(json.get("token").is_none());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_has_uuid_or_proxy_collision(pool: SqlitePool) {
+        let mut instance = new_instance();
+        instance.uuid = "11111111-1111-1111-1111-111111111111".into();
+        instance.proxy_url = "https://edge.corp.example:8443/base".into();
+        instance.save(&pool).await.unwrap();
+
+        assert!(Instance::has_uuid_or_proxy_collision(
+            &pool,
+            "11111111-1111-1111-1111-111111111111",
+            "https://other.example"
+        )
+        .await
+        .unwrap());
+        assert!(Instance::has_uuid_or_proxy_collision(
+            &pool,
+            "22222222-2222-2222-2222-222222222222",
+            "https://EDGE.corp.example:8443/different-path"
+        )
+        .await
+        .unwrap());
+        assert!(!Instance::has_uuid_or_proxy_collision(
+            &pool,
+            "22222222-2222-2222-2222-222222222222",
+            "https://second.corp.example:8443"
+        )
+        .await
+        .unwrap());
     }
 }

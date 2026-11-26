@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, Response, StatusCode, Url, redirect::Policy};
+use reqwest::{redirect::Policy, Client, Response, StatusCode, Url};
 use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
@@ -17,7 +17,8 @@ use xguard_client_proto::xguard::client_types::{
 
 use crate::{
     proxy::{
-        construct_platform_header, join_proxy_endpoint, read_error_message, validate_proxy_url,
+        construct_platform_header, join_proxy_endpoint, read_error_message,
+        same_registrable_domain, validate_proxy_url,
     },
     version::{CLIENT_PLATFORM_HEADER, CLIENT_VERSION_HEADER, PKG_VERSION},
 };
@@ -90,6 +91,32 @@ async fn enrollment_post(
         })?;
 
     check_enrollment_response(response).await
+}
+
+/// Verifies that the server-reported instance URL belongs to the same registrable domain as the
+/// Edge URL the user enrolled with, and pins `proxy_url` so the server cannot redirect FIDO2 or
+/// API traffic onto a third-party domain.
+fn validate_and_pin_instance(
+    proxy_url: &Url,
+    instance: &mut xguard_client_proto::xguard::client_types::InstanceInfo,
+) -> Result<(), EnrollmentError> {
+    let server_url = Url::parse(&instance.url).map_err(|err| EnrollmentError::Other {
+        message: format!(
+            "Server returned invalid instance URL '{}': {err}",
+            instance.url
+        ),
+    })?;
+    if validate_proxy_url(&server_url).is_err() || !same_registrable_domain(proxy_url, &server_url)
+    {
+        return Err(EnrollmentError::Other {
+            message: format!(
+                "Refusing instance URL '{}' on a different domain than '{}'",
+                instance.url, proxy_url
+            ),
+        });
+    }
+    instance.proxy_url = proxy_url.to_string();
+    Ok(())
 }
 
 /// Check an enrollment response status and map it to `EnrollmentError`.
@@ -173,10 +200,13 @@ pub async fn enrollment_start(
 
     let cookie = extract_xguard_cookie(&response)?;
 
-    let body: EnrollmentStartResponse =
+    let mut body: EnrollmentStartResponse =
         response.json().await.map_err(|e| EnrollmentError::Other {
             message: format!("Failed to parse enrollment response: {e}"),
         })?;
+    if let Some(ref mut instance) = body.instance {
+        validate_and_pin_instance(&proxy_url, instance)?;
+    }
 
     let session = EnrollmentSession {
         cookie,
@@ -204,9 +234,14 @@ pub async fn enrollment_create_device(
     )
     .await?;
 
-    response.json().await.map_err(|e| EnrollmentError::Other {
-        message: format!("Failed to parse create_device response: {e}"),
-    })
+    let mut body: DeviceConfigResponse =
+        response.json().await.map_err(|e| EnrollmentError::Other {
+            message: format!("Failed to parse create_device response: {e}"),
+        })?;
+    if let Some(ref mut instance) = body.instance {
+        validate_and_pin_instance(&session.proxy_url, instance)?;
+    }
+    Ok(body)
 }
 
 /// Activate the user account during enrollment.
@@ -292,9 +327,14 @@ pub async fn enrollment_network_info(
     )
     .await?;
 
-    response.json().await.map_err(|e| EnrollmentError::Other {
-        message: format!("Failed to parse network_info response: {e}"),
-    })
+    let mut body: DeviceConfigResponse =
+        response.json().await.map_err(|e| EnrollmentError::Other {
+            message: format!("Failed to parse network_info response: {e}"),
+        })?;
+    if let Some(ref mut instance) = body.instance {
+        validate_and_pin_instance(&session.proxy_url, instance)?;
+    }
+    Ok(body)
 }
 
 /// Mark the enrollment session as finished.
@@ -312,8 +352,8 @@ mod tests {
     use reqwest::Url;
     use serde_json::json;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
     };
 
     use super::*;
@@ -337,7 +377,7 @@ mod tests {
         })
     }
 
-    fn full_start_json() -> serde_json::Value {
+    fn full_start_json(base_url: &str) -> serde_json::Value {
         json!({
             "admin": {
                 "name": "Admin",
@@ -355,7 +395,7 @@ mod tests {
             "instance": {
                 "id": "inst-1",
                 "name": "Test Instance",
-                "url": "https://test.xguard.local",
+                "url": base_url,
                 "proxy_url": "https://proxy.xguard.local",
                 "username": "jdoe",
                 "enterprise_enabled": false,
@@ -370,7 +410,7 @@ mod tests {
     #[tokio::test]
     async fn test_start_success() {
         let server = MockServer::start().await;
-        let response_body = full_start_json();
+        let response_body = full_start_json(&server.uri());
 
         Mock::given(method("POST"))
             .and(path("/api/v1/enrollment/start"))
@@ -386,7 +426,9 @@ mod tests {
             .await;
 
         let url = mock_url(&server);
-        let (session, response) = enrollment_start(url, "valid-token".into()).await.unwrap();
+        let (session, response) = enrollment_start(url.clone(), "valid-token".into())
+            .await
+            .unwrap();
         let user = response.user.expect("user must be present");
         let admin = response.admin.expect("admin must be present");
         let settings = response.settings.expect("settings must be present");
@@ -398,8 +440,34 @@ mod tests {
         assert_eq!(admin.name, "Admin");
         assert!(settings.mfa_required);
         assert_eq!(instance.id, "inst-1");
+        assert_eq!(instance.proxy_url, url.as_str());
         assert_eq!(response.deadline_timestamp, 1734567890);
         assert_eq!(response.final_page_content, "Welcome!");
+    }
+
+    #[tokio::test]
+    async fn test_start_rejects_cross_domain_instance_url() {
+        let server = MockServer::start().await;
+        let response_body = full_start_json("https://idp.victim.com");
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/enrollment/start"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&response_body)
+                    .insert_header(
+                        "Set-Cookie",
+                        "xguard_proxy=test-session-cookie; Path=/api/v1/enrollment",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let url = mock_url(&server);
+        let err = enrollment_start(url, "valid-token".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnrollmentError::Other { .. }));
     }
 
     #[tokio::test]
@@ -492,7 +560,7 @@ mod tests {
         }
     }
 
-    fn device_config_json(assigned_ip: &str) -> serde_json::Value {
+    fn device_config_json(base_url: &str, assigned_ip: &str) -> serde_json::Value {
         json!({
             "device": {
                 "id": 1,
@@ -515,7 +583,7 @@ mod tests {
             "instance": {
                 "id": "inst-1",
                 "name": "Test Instance",
-                "url": "https://test.xguard.local",
+                "url": base_url,
                 "proxy_url": "https://proxy.xguard.local",
                 "username": "jdoe",
                 "enterprise_enabled": false,
@@ -527,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_device_success() {
         let server = MockServer::start().await;
-        let response_body = device_config_json("10.0.0.1");
+        let response_body = device_config_json(&server.uri(), "10.0.0.1");
 
         Mock::given(method("POST"))
             .and(path("/api/v1/enrollment/create_device"))
@@ -606,7 +674,7 @@ mod tests {
     #[tokio::test]
     async fn test_network_info_success() {
         let server = MockServer::start().await;
-        let response_body = device_config_json("10.0.0.2");
+        let response_body = device_config_json(&server.uri(), "10.0.0.2");
 
         Mock::given(method("POST"))
             .and(path("/api/v1/enrollment/network_info"))

@@ -4,11 +4,11 @@ use tauri_plugin_notification::NotificationExt;
 pub use xguard_client_core::events::EventKey;
 
 use crate::{
-    ConnectionType,
     appstate::AppState,
     commands::LocationInfo,
-    database::models::{Id, instance::InstanceInfo, location::LocationMfaMethod},
-    window_manager::{COMPACT_WINDOW_ID, WindowManager},
+    database::models::{instance::InstanceInfo, location::LocationMfaMethod, Id},
+    window_manager::{WindowManager, COMPACT_WINDOW_ID},
+    ConnectionType,
 };
 
 /// Used as payload for [`DEAD_CONNECTION_DROPPED`] event
@@ -137,6 +137,13 @@ pub fn handle_deep_link(app_handle: &AppHandle, urls: &[Url]) {
                 }
             }
             if let (Some(token), Some(url)) = (token, url) {
+                if token.is_empty()
+                    || token.len() > 512
+                    || token.bytes().any(|b| b.is_ascii_control())
+                {
+                    warn!("Ignoring deep link with invalid provisioning token.");
+                    continue;
+                }
                 let parsed = match Url::parse(&url) {
                     Ok(parsed) => parsed,
                     Err(err) => {

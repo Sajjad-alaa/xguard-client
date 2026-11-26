@@ -2,12 +2,14 @@ import './style.scss';
 
 import { useLoaderData, useNavigate, useSearch } from '@tanstack/react-router';
 import { error } from '@tauri-apps/plugin-log';
-import { Fragment, useMemo } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import z from 'zod';
 import { Button } from '../../../shared/components/Button/Button';
 import { ButtonVariant } from '../../../shared/components/Button/types';
+import { Checkbox } from '../../../shared/components/Checkbox/Checkbox';
 import { Controls } from '../../../shared/components/Controls/Controls';
 import { FullPageTitle } from '../../../shared/components/FullPageTitle/FullPageTitle';
+import { InfoBanner } from '../../../shared/components/InfoBanner/InfoBanner';
 import { SizedBox } from '../../../shared/components/SizedBox/SizedBox';
 import { useAppForm } from '../../../shared/form';
 import { formChangeLogic } from '../../../shared/formLogic';
@@ -36,6 +38,20 @@ export const AddInstancePage = () => {
   const searchValues = useSearch({ from: '/full/_default/add/instance' });
 
   const hasInitialValues = isPresent(searchValues.token) && isPresent(searchValues.url);
+  const [confirmed, setConfirmed] = useState(false);
+
+  const targetOrigin = useMemo(() => {
+    if (!searchValues.url) return '';
+    try {
+      return new URL(searchValues.url).origin;
+    } catch {
+      return searchValues.url;
+    }
+  }, [searchValues.url]);
+
+  useEffect(() => {
+    setConfirmed(false);
+  }, [searchValues.url, searchValues.token]);
 
   const defaultValues = useMemo((): FormFields => {
     return {
@@ -53,6 +69,9 @@ export const AddInstancePage = () => {
       onChange: formSchema,
     },
     onSubmit: async ({ value, formApi }) => {
+      if (hasInitialValues && !confirmed) {
+        return;
+      }
       const result = await enrollmentAddInstance(value);
       if (result.error ?? result.errorKind) {
         void error(
@@ -115,6 +134,20 @@ export const AddInstancePage = () => {
           <form.AppField name="name">
             {(field) => <field.FormInput required label="Device name" />}
           </form.AppField>
+          {hasInitialValues && (
+            <Fragment>
+              <SizedBox height={ThemeSpacing.Xl} />
+              <InfoBanner
+                message={`You are about to enroll this device with server ${targetOrigin}. Only continue if you trust this server and expected this enrollment link.`}
+              />
+              <SizedBox height={ThemeSpacing.Md} />
+              <Checkbox
+                active={confirmed}
+                text={`I confirm I want to enroll this device with ${targetOrigin}`}
+                onClick={() => setConfirmed((prev) => !prev)}
+              />
+            </Fragment>
+          )}
           <Controls>
             <Button
               text="Back"
@@ -128,6 +161,7 @@ export const AddInstancePage = () => {
                 {(isSubmitting) => (
                   <Button
                     text="Add Instance"
+                    disabled={hasInitialValues && !confirmed}
                     loading={isSubmitting}
                     variant={ButtonVariant.Primary}
                     onClick={() => {

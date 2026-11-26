@@ -6,7 +6,7 @@
 //! its own origin (`xguard_core::fido2::client_data_json`). The two must stay byte-for-byte
 //! identical.
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Url;
 use serde_json::Value;
 
@@ -78,6 +78,21 @@ impl RelyingParty {
             id,
             origin: instance_url.origin().ascii_serialization(),
         })
+    }
+
+    /// Ensures the instance URL shares the same registrable domain as the enrolled proxy URL so
+    /// an untrusted server cannot redirect FIDO2 ceremonies to a third-party site.
+    pub fn for_instance_with_proxy(
+        instance_url: &Url,
+        proxy_url: &Url,
+    ) -> Result<Self, Fido2Error> {
+        let rp = Self::for_instance(instance_url)?;
+        if !xguard_client_core::proxy::same_registrable_domain(instance_url, proxy_url) {
+            return Err(Fido2Error::MalformedChallenge(
+                "instance URL does not match the enrolled server's domain".into(),
+            ));
+        }
+        Ok(rp)
     }
 }
 
@@ -353,6 +368,17 @@ mod tests {
         );
         assert!(RelyingParty::for_instance(&Url::parse("https://10.0.0.1/").unwrap()).is_err());
         assert!(RelyingParty::for_instance(&Url::parse("ftp://example.com/").unwrap()).is_err());
+
+        assert!(RelyingParty::for_instance_with_proxy(
+            &Url::parse("https://core.corp.example/").unwrap(),
+            &Url::parse("https://edge.corp.example/").unwrap()
+        )
+        .is_ok());
+        assert!(RelyingParty::for_instance_with_proxy(
+            &Url::parse("https://idp.victim.com/").unwrap(),
+            &Url::parse("https://edge.corp.example/").unwrap()
+        )
+        .is_err());
     }
 
     #[test]
