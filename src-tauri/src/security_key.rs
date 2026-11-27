@@ -2,9 +2,9 @@
 //!
 //! - **Linux and macOS:** CTAP2 over USB HID ([`hid`]). The app collects the PIN, so every
 //!   ceremony verifies the user (PIN) and their presence (touch).
-//! - **Windows:** not implemented yet. Windows only lets elevated processes talk to a key over
-//!   HID; normal apps must use the platform WebAuthn API, which this client does not drive yet.
-//!   Every ceremony fails with [`Fido2Error::Unsupported`].
+//! - **Windows:** native platform WebAuthn API (`webauthn.dll` in [`windows`]). Windows collects
+//!   the key PIN and touch in its own OS dialog, enforcing cross-platform roaming keys and user
+//!   verification.
 //!
 //! The client data the key signs is the canonical JSON of [`protocol::client_data_json`], which
 //! XGuard Core rebuilds from the challenge it issued and its own origin. The relying party is
@@ -15,6 +15,8 @@
 #[cfg(not(windows))]
 mod hid;
 pub mod protocol;
+#[cfg(windows)]
+mod windows;
 
 use std::{
     sync::{Arc, LazyLock},
@@ -22,11 +24,12 @@ use std::{
 };
 
 use reqwest::Url;
-use secrecy::{ExposeSecret, SecretString};
+#[cfg(not(windows))]
+use secrecy::ExposeSecret;
+use secrecy::SecretString;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[cfg_attr(windows, allow(unused_imports))]
 use protocol::{
     ClientDataType, RelyingParty, client_data_json, decode_credential_ids, parse_creation_options,
     registration_response, validate_challenge,
@@ -112,7 +115,7 @@ pub enum Fido2Error {
 }
 
 /// Runs a blocking ceremony with the single-ceremony lock, the timeout and cancellation.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 async fn run_ceremony<T, F>(cancel: CancellationToken, ceremony: F) -> Result<T, Fido2Error>
 where
     T: Send + 'static,
@@ -155,7 +158,7 @@ pub async fn assert_for_mfa(
     challenge: &str,
     credential_ids: &[String],
     pin: Option<SecretString>,
-    _context: PlatformContext,
+    context: PlatformContext,
     cancel: CancellationToken,
 ) -> Result<Assertion, Fido2Error> {
     let rp = RelyingParty::for_instance(instance_url)?;
@@ -164,6 +167,7 @@ pub async fn assert_for_mfa(
     let client_data = client_data_json(ClientDataType::Get, challenge, &rp.origin);
     #[cfg(not(windows))]
     {
+        let _ = context;
         let pin = required_pin(pin)?;
         run_ceremony(cancel, move || {
             hid::get_assertion(&rp.id, &client_data, &credential_ids, pin.expose_secret())
@@ -172,8 +176,8 @@ pub async fn assert_for_mfa(
     }
     #[cfg(windows)]
     {
-        let _ = (pin, cancel, client_data, credential_ids, rp);
-        Err(Fido2Error::Unsupported)
+        let _ = pin;
+        windows::get_assertion(rp.id, client_data, credential_ids, context, cancel).await
     }
 }
 
@@ -183,7 +187,7 @@ pub async fn register_security_key(
     challenge: &str,
     instance_url: &Url,
     pin: Option<SecretString>,
-    _context: PlatformContext,
+    context: PlatformContext,
     cancel: CancellationToken,
 ) -> Result<String, Fido2Error> {
     let rp = RelyingParty::for_instance(instance_url)?;
@@ -191,6 +195,7 @@ pub async fn register_security_key(
     let client_data = client_data_json(ClientDataType::Create, &options.challenge, &rp.origin);
     #[cfg(not(windows))]
     {
+        let _ = context;
         let pin = required_pin(pin)?;
         let (credential_id, auth_data) = run_ceremony(cancel, {
             let client_data = client_data.clone();
@@ -205,8 +210,14 @@ pub async fn register_security_key(
     }
     #[cfg(windows)]
     {
-        let _ = (pin, cancel, client_data, options);
-        Err(Fido2Error::Unsupported)
+        let _ = pin;
+        let (credential_id, auth_data) =
+            windows::make_credential(options, client_data.clone(), context, cancel).await?;
+        Ok(registration_response(
+            &credential_id,
+            &auth_data,
+            &client_data,
+        ))
     }
 }
 

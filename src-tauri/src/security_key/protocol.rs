@@ -322,6 +322,83 @@ pub fn map_device_error(message: &str) -> Fido2Error {
     }
 }
 
+/// Maps Windows `webauthn.dll` HRESULTs and W3C exception DOM names to [`Fido2Error`].
+#[must_use]
+pub fn map_windows_hresult(hr: i32, error_name: Option<&str>) -> Fido2Error {
+    const ERROR_CANCELLED_HR: u32 = 0x8007_04C7;
+    const ERROR_TIMEOUT_HR: u32 = 0x8007_05B4;
+    const NTE_EXISTS_HR: u32 = 0x8009_000F;
+    const NTE_NOT_FOUND_HR: u32 = 0x8009_0011;
+    const NTE_INVALID_PARAMETER_HR: u32 = 0x8009_0027;
+    const NTE_NOT_SUPPORTED_HR: u32 = 0x8009_0029;
+    const NTE_DEVICE_NOT_FOUND_HR: u32 = 0x8009_0035;
+    const NTE_USER_CANCELLED_HR: u32 = 0x8009_0036;
+
+    let code = hr as u32;
+    match code {
+        ERROR_CANCELLED_HR | NTE_USER_CANCELLED_HR => Fido2Error::Cancelled,
+        ERROR_TIMEOUT_HR => Fido2Error::Timeout,
+        NTE_EXISTS_HR => Fido2Error::CredentialExcluded,
+        NTE_NOT_FOUND_HR => Fido2Error::NoCredentials,
+        NTE_DEVICE_NOT_FOUND_HR => Fido2Error::NoDevice,
+        NTE_NOT_SUPPORTED_HR => Fido2Error::NotASecurityKey,
+        NTE_INVALID_PARAMETER_HR => {
+            Fido2Error::MalformedChallenge("invalid Windows WebAuthn parameter".into())
+        }
+        _ => match error_name.unwrap_or_default() {
+            "AbortError" => Fido2Error::Cancelled,
+            "InvalidStateError" => Fido2Error::CredentialExcluded,
+            "NotFoundError" => Fido2Error::NoCredentials,
+            "ConstraintError" | "NotSupportedError" => Fido2Error::NotASecurityKey,
+            "NotAllowedError" => Fido2Error::NotAllowed,
+            "SecurityError" => {
+                Fido2Error::MalformedChallenge("relying party rejected by Windows WebAuthn".into())
+            }
+            "" => Fido2Error::Device(format!("Windows WebAuthn failed (0x{code:08x})")),
+            name => Fido2Error::Device(format!("Windows WebAuthn failed: {name} (0x{code:08x})")),
+        },
+    }
+}
+
+/// Validates authenticator data flags and transport reported by Windows `webauthn.dll`.
+/// Enforces user presence (`0x01`), user verification (`0x04`), disallows synced/backup-eligible
+/// passkeys (`0x08`), and rejects platform-internal authenticators (`0x10`).
+pub fn validate_windows_auth_data(
+    auth_data: &[u8],
+    used_transport: Option<u32>,
+    is_registration: bool,
+) -> Result<(), Fido2Error> {
+    const FLAG_UP: u8 = 0x01;
+    const FLAG_UV: u8 = 0x04;
+    const FLAG_BE: u8 = 0x08;
+    const FLAG_AT: u8 = 0x40;
+    const TRANSPORT_INTERNAL: u32 = 0x10;
+
+    if auth_data.len() < 37 {
+        return Err(Fido2Error::Device(
+            "Windows WebAuthn returned truncated authenticator data".into(),
+        ));
+    }
+    let flags = auth_data[32];
+    if (flags & FLAG_UP) == 0 || (flags & FLAG_UV) == 0 {
+        return Err(Fido2Error::NotAllowed);
+    }
+    if (flags & FLAG_BE) != 0 {
+        return Err(Fido2Error::NotASecurityKey);
+    }
+    if is_registration && (flags & FLAG_AT) == 0 {
+        return Err(Fido2Error::Device(
+            "Windows WebAuthn registration returned no attested credential".into(),
+        ));
+    }
+    if used_transport.is_some_and(|t| {
+        t != 0 && (t & TRANSPORT_INTERNAL) != 0 && (t & !TRANSPORT_INTERNAL) == 0
+    }) {
+        return Err(Fido2Error::NotASecurityKey);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +575,66 @@ mod tests {
             map_device_error("something else\nmore"),
             Fido2Error::Device(message) if message == "something else"
         ));
+    }
+
+    #[test]
+    fn windows_hresult_and_auth_data_are_mapped_and_validated() {
+        assert!(matches!(
+            map_windows_hresult(0x8007_04C7u32 as i32, Some("NotAllowedError")),
+            Fido2Error::Cancelled
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_0036u32 as i32, None),
+            Fido2Error::Cancelled
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8007_05B4u32 as i32, Some("NotAllowedError")),
+            Fido2Error::Timeout
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_000Fu32 as i32, Some("InvalidStateError")),
+            Fido2Error::CredentialExcluded
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_0011u32 as i32, None),
+            Fido2Error::NoCredentials
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_0035u32 as i32, None),
+            Fido2Error::NoDevice
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_0029u32 as i32, Some("ConstraintError")),
+            Fido2Error::NotASecurityKey
+        ));
+        assert!(matches!(
+            map_windows_hresult(0x8009_0020u32 as i32, Some("NotAllowedError")),
+            Fido2Error::NotAllowed
+        ));
+
+        let mut auth_data = vec![0u8; 37];
+        auth_data[32] = 0x45; // UP | UV | AT
+        validate_windows_auth_data(&auth_data, Some(0x01), true).unwrap();
+
+        // Synced / backup-eligible passkeys and internal authenticators are refused.
+        let mut backed_up = auth_data.clone();
+        backed_up[32] |= 0x08;
+        assert!(matches!(
+            validate_windows_auth_data(&backed_up, Some(0x01), true),
+            Err(Fido2Error::NotASecurityKey)
+        ));
+        assert!(matches!(
+            validate_windows_auth_data(&auth_data, Some(0x10), true),
+            Err(Fido2Error::NotASecurityKey)
+        ));
+
+        // Missing UV or truncated authData fail.
+        let mut no_uv = auth_data;
+        no_uv[32] = 0x41;
+        assert!(matches!(
+            validate_windows_auth_data(&no_uv, Some(0x01), false),
+            Err(Fido2Error::NotAllowed)
+        ));
+        assert!(validate_windows_auth_data(&[0u8; 10], None, false).is_err());
     }
 }

@@ -9,6 +9,7 @@ use ring::{
     },
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use wiremock::{
     matchers::{body_partial_json, method, path},
     Mock, MockServer, ResponseTemplate,
@@ -16,8 +17,8 @@ use wiremock::{
 
 use super::{
     connect_message, encode_der_ecdsa_sig, encode_p256_spki, is_server_nonce,
-    linux_tpm::{LinuxTpmKeyStore, TpmTransport},
-    mfa_start_message,
+    linux_tpm::{encode_tpm2_certify_cbor, LinuxTpmKeyStore, TpmTransport},
+    mfa_start_message, p1363_p256_to_der, parse_bcrypt_ecc_p256_public_blob,
     register::{
         register_hardware_key, register_or_confirm, request_sign_challenge, RegisterOutcome,
     },
@@ -125,6 +126,10 @@ fn signing_prefix_allowlist_and_canonical_messages() {
 struct MockTpmTransport {
     kp: EcdsaKeyPair,
     seen_commands: Mutex<Vec<u32>>,
+    ek_cert_der: Option<Vec<u8>>,
+    certify_info: Vec<u8>,
+    certify_sig: Vec<u8>,
+    seen_qualifying_data: Mutex<Option<Vec<u8>>>,
 }
 
 impl MockTpmTransport {
@@ -136,6 +141,10 @@ impl MockTpmTransport {
         Self {
             kp,
             seen_commands: Mutex::new(Vec::new()),
+            ek_cert_der: None,
+            certify_info: vec![0xff, 0x54, 0x43, 0x47, 0x80, 0x17, 1, 2],
+            certify_sig: vec![0x00, 0x18, 0x00, 0x0b, 0x00, 0x02, 1, 2],
+            seen_qualifying_data: Mutex::new(None),
         }
     }
 
@@ -190,10 +199,6 @@ impl TpmTransport for MockTpmTransport {
                 rsp.extend_from_slice(&params);
             }
             0x0000_015D => {
-                // Sign: extract payload digest? Sign over mock payload is in real test; wait —
-                // `kp.sign` hashes its input! So in MockTpmTransport we verify TPM wire framing by
-                // emitting fixed-format TPMT_SIGNATURE from raw SHA-256? Wait: ring `EcdsaKeyPair`
-                // hashes message internally, so if we know the message we can pass it, OR check DER!
                 let mut params = Vec::new();
                 params.extend_from_slice(&0x0018u16.to_be_bytes()); // ECDSA
                 params.extend_from_slice(&0x000Bu16.to_be_bytes()); // SHA256
@@ -203,6 +208,63 @@ impl TpmTransport for MockTpmTransport {
                 params.extend_from_slice(&r);
                 params.extend_from_slice(&32u16.to_be_bytes());
                 params.extend_from_slice(&s);
+                let total = 14 + params.len() as u32;
+                rsp.extend_from_slice(&0x8002u16.to_be_bytes());
+                rsp.extend_from_slice(&total.to_be_bytes());
+                rsp.extend_from_slice(&0u32.to_be_bytes());
+                rsp.extend_from_slice(&(params.len() as u32).to_be_bytes());
+                rsp.extend_from_slice(&params);
+            }
+            0x0000_0169 => {
+                // TPM2_NV_ReadPublic
+                let nv_index = u32::from_be_bytes(command[10..14].try_into().unwrap());
+                if let Some(der) = self.ek_cert_der.as_ref().filter(|_| nv_index == 0x01C0_000A) {
+                    let mut nv_pub = Vec::new();
+                    nv_pub.extend_from_slice(&nv_index.to_be_bytes());
+                    nv_pub.extend_from_slice(&0x000Bu16.to_be_bytes()); // SHA256
+                    nv_pub.extend_from_slice(&0u32.to_be_bytes()); // attrs
+                    nv_pub.extend_from_slice(&0u16.to_be_bytes()); // authPolicy
+                    nv_pub.extend_from_slice(&(der.len() as u16).to_be_bytes());
+                    let total = 10 + 2 + nv_pub.len() as u32;
+                    rsp.extend_from_slice(&0x8001u16.to_be_bytes());
+                    rsp.extend_from_slice(&total.to_be_bytes());
+                    rsp.extend_from_slice(&0u32.to_be_bytes());
+                    rsp.extend_from_slice(&(nv_pub.len() as u16).to_be_bytes());
+                    rsp.extend_from_slice(&nv_pub);
+                } else {
+                    rsp.extend_from_slice(&0x8001u16.to_be_bytes());
+                    rsp.extend_from_slice(&10u32.to_be_bytes());
+                    rsp.extend_from_slice(&0x0000_018Bu32.to_be_bytes()); // TPM_RC_HANDLE
+                }
+            }
+            0x0000_014E => {
+                // TPM2_NV_Read
+                let size = u16::from_be_bytes(command[31..33].try_into().unwrap()) as usize;
+                let offset = u16::from_be_bytes(command[33..35].try_into().unwrap()) as usize;
+                let der = self.ek_cert_der.as_deref().unwrap_or(&[]);
+                let start = offset.min(der.len());
+                let end = (offset + size).min(der.len());
+                let chunk = &der[start..end];
+                let mut params = Vec::with_capacity(2 + chunk.len());
+                params.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                params.extend_from_slice(chunk);
+                let total = 14 + params.len() as u32;
+                rsp.extend_from_slice(&0x8002u16.to_be_bytes());
+                rsp.extend_from_slice(&total.to_be_bytes());
+                rsp.extend_from_slice(&0u32.to_be_bytes());
+                rsp.extend_from_slice(&(params.len() as u32).to_be_bytes());
+                rsp.extend_from_slice(&params);
+            }
+            0x0000_0148 => {
+                // TPM2_Certify: capture qualifyingData after 2x 9-byte PWAP sessions (offset 40)
+                let qd_len = u16::from_be_bytes(command[40..42].try_into().unwrap()) as usize;
+                let qd = command[42..42 + qd_len].to_vec();
+                *self.seen_qualifying_data.lock().unwrap() = Some(qd);
+                let mut params =
+                    Vec::with_capacity(2 + self.certify_info.len() + self.certify_sig.len());
+                params.extend_from_slice(&(self.certify_info.len() as u16).to_be_bytes());
+                params.extend_from_slice(&self.certify_info);
+                params.extend_from_slice(&self.certify_sig);
                 let total = 14 + params.len() as u32;
                 rsp.extend_from_slice(&0x8002u16.to_be_bytes());
                 rsp.extend_from_slice(&total.to_be_bytes());
@@ -620,4 +682,284 @@ async fn no_user_level_fallback_when_the_service_is_unreachable() {
     });
     assert_eq!(before, after);
     assert!(store::load(&pool, instance.id).await.is_none());
+}
+
+#[test]
+fn tpm_get_attestation_falls_back_to_ek_cert_from_nv() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mock = MockTpmTransport::new();
+    let mut ek_der = vec![0xab; 1100];
+    ek_der[0] = 0x30;
+    ek_der[1] = 0x82;
+    mock.ek_cert_der = Some(ek_der.clone());
+    let mock = Arc::new(mock);
+
+    struct SharedMock(Arc<MockTpmTransport>);
+    impl TpmTransport for SharedMock {
+        fn transmit(&self, command: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+            self.0.transmit(command)
+        }
+    }
+
+    let store = LinuxTpmKeyStore::with_transport(
+        dir.path().to_path_buf(),
+        Box::new(SharedMock(Arc::clone(&mock))),
+    );
+    let att = store
+        .get_attestation("inst-ek-1", &nonce('a'))
+        .unwrap()
+        .expect("EK cert attestation should be returned");
+    assert_eq!(att.format, "tpm_ek_cert");
+    assert_eq!(att.certificate_chain_b64, vec![BASE64.encode(&ek_der)]);
+    assert!(att.attestation_object_b64.is_none());
+
+    let seen = mock.seen_commands.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|&&cc| cc == 0x0000_0169).count(),
+        1,
+        "TPM2_NV_ReadPublic should probe ECC EK index"
+    );
+    assert_eq!(
+        seen.iter().filter(|&&cc| cc == 0x0000_014E).count(),
+        2,
+        "TPM2_NV_Read should fetch 1100-byte cert in two chunks"
+    );
+}
+
+#[test]
+fn tpm_get_attestation_uses_ak_config_tpm2_certify() {
+    let dir = tempfile::tempdir().unwrap();
+    let ak_cert_b64 = BASE64.encode(b"mock-ak-cert-der");
+    std::fs::write(
+        dir.path().join("ak.json"),
+        serde_json::to_vec(&json!({
+            "ak_handle": 0x8101_0001u32,
+            "certificate_chain_b64": [ak_cert_b64],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mock = Arc::new(MockTpmTransport::new());
+    struct SharedMock(Arc<MockTpmTransport>);
+    impl TpmTransport for SharedMock {
+        fn transmit(&self, command: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+            self.0.transmit(command)
+        }
+    }
+
+    let store = LinuxTpmKeyStore::with_transport(
+        dir.path().to_path_buf(),
+        Box::new(SharedMock(Arc::clone(&mock))),
+    );
+    let att = store
+        .get_attestation("inst-certify-1", "nonce-abc")
+        .unwrap()
+        .expect("tpm2_certify attestation should be returned");
+    assert_eq!(att.format, "tpm2_certify");
+    assert_eq!(att.certificate_chain_b64, vec![ak_cert_b64]);
+    assert_eq!(
+        mock.seen_qualifying_data.lock().unwrap().as_deref(),
+        Some(&Sha256::digest(b"nonce-abc")[..])
+    );
+
+    let cbor = BASE64
+        .decode(att.attestation_object_b64.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(cbor[0], 0xa4);
+    assert_eq!(
+        cbor,
+        encode_tpm2_certify_cbor(
+            &mock.certify_info,
+            &mock.certify_sig,
+            &mock.tpm2b_public()[2..]
+        )
+    );
+}
+
+#[tokio::test]
+async fn register_hardware_key_sends_challenge_bound_attestation() {
+    use std::{future::Future, pin::Pin};
+    use super::{HwKeyAttestationData, HwKeyPublic, HwKeySig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ak_cert_b64 = BASE64.encode(b"mock-ak-cert-der");
+    std::fs::write(
+        dir.path().join("ak.json"),
+        serde_json::to_vec(&json!({
+            "ak_handle": 0x8101_0001u32,
+            "certificate_chain_b64": [ak_cert_b64],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mock = Arc::new(MockTpmTransport::new());
+    struct SharedMock(Arc<MockTpmTransport>);
+    impl TpmTransport for SharedMock {
+        fn transmit(&self, command: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+            self.0.transmit(command)
+        }
+    }
+    struct TestTpmSigner(LinuxTpmKeyStore);
+    impl HwKeySigner for TestTpmSigner {
+        fn get_key<'a>(
+            &'a self,
+            instance_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<HwKeyPublic, HwKeyError>> + Send + 'a>> {
+            Box::pin(async move { self.0.get_key(instance_id) })
+        }
+        fn sign<'a>(
+            &'a self,
+            instance_id: &'a str,
+            payload: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<HwKeySig, HwKeyError>> + Send + 'a>> {
+            Box::pin(async move {
+                let (der, fingerprint) = self.0.sign(instance_id, payload)?;
+                Ok(HwKeySig {
+                    signature: BASE64.encode(der),
+                    fingerprint,
+                })
+            })
+        }
+        fn get_attestation<'a>(
+            &'a self,
+            instance_id: &'a str,
+            challenge_nonce: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<HwKeyAttestationData>, HwKeyError>> + Send + 'a>>
+        {
+            Box::pin(async move { self.0.get_attestation(instance_id, challenge_nonce) })
+        }
+    }
+
+    let store = LinuxTpmKeyStore::with_transport(
+        dir.path().to_path_buf(),
+        Box::new(SharedMock(Arc::clone(&mock))),
+    );
+    let key = store.get_key("inst-reg-att").unwrap();
+    let signer = TestTpmSigner(store);
+
+    let challenge_nonce = nonce('e');
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/challenge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nonce": challenge_nonce,
+            "expires_in_secs": 120,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/posture/key/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "fingerprint": key.fingerprint,
+            "backing": HardwareKeyBacking::Tpm as i32,
+            "attestation_status": 2,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    let resp = register_hardware_key(&url, "wg", "tok", "inst-reg-att", &signer)
+        .await
+        .unwrap();
+    assert_eq!(resp.fingerprint, key.fingerprint);
+    assert_eq!(
+        mock.seen_qualifying_data.lock().unwrap().as_deref(),
+        Some(&Sha256::digest(challenge_nonce.as_bytes())[..])
+    );
+
+    let reg = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path().ends_with("key/register"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reg.body).unwrap();
+    assert_eq!(body["nonce"], json!(challenge_nonce));
+    assert_eq!(body["attestation"]["format"], json!("tpm2_certify"));
+    assert_eq!(
+        body["attestation"]["certificate_chain_b64"],
+        json!([ak_cert_b64])
+    );
+    let expected_cbor = encode_tpm2_certify_cbor(
+        &mock.certify_info,
+        &mock.certify_sig,
+        &mock.tpm2b_public()[2..],
+    );
+    assert_eq!(
+        body["attestation"]["attestation_object_b64"],
+        json!(BASE64.encode(expected_cbor))
+    );
+}
+
+#[test]
+fn parse_bcrypt_ecc_p256_public_blob_valid_and_rejects_bad() {
+    let mut blob = Vec::with_capacity(72);
+    blob.extend_from_slice(&0x3153_4345u32.to_le_bytes()); // "ECS1"
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(&[0x11u8; 32]);
+    blob.extend_from_slice(&[0x22u8; 32]);
+
+    let mut point = [0u8; 65];
+    point[0] = 0x04;
+    point[1..33].copy_from_slice(&[0x11u8; 32]);
+    point[33..65].copy_from_slice(&[0x22u8; 32]);
+    assert_eq!(
+        parse_bcrypt_ecc_p256_public_blob(&blob).unwrap(),
+        encode_p256_spki(&point).unwrap()
+    );
+
+    assert!(matches!(
+        parse_bcrypt_ecc_p256_public_blob(&blob[..71]),
+        Err(HwKeyError::Crypto(_))
+    ));
+    let mut bad_magic = blob.clone();
+    bad_magic[0..4].copy_from_slice(&0x3253_4345u32.to_le_bytes());
+    assert!(matches!(
+        parse_bcrypt_ecc_p256_public_blob(&bad_magic),
+        Err(HwKeyError::Crypto(_))
+    ));
+    let mut bad_cb = blob;
+    bad_cb[4..8].copy_from_slice(&48u32.to_le_bytes());
+    assert!(matches!(
+        parse_bcrypt_ecc_p256_public_blob(&bad_cb),
+        Err(HwKeyError::Crypto(_))
+    ));
+}
+
+#[test]
+fn p1363_p256_to_der_encodes_and_validates_len() {
+    let mut raw = [0u8; 64];
+    raw[..32].fill(0x80);
+    raw[32..64].fill(0x7f);
+    let der = p1363_p256_to_der(&raw).unwrap();
+    assert_eq!(der, encode_der_ecdsa_sig(&raw[..32], &raw[32..64]));
+    assert_eq!(der[0], 0x30);
+    assert_eq!(der[2], 0x02);
+    assert_eq!(der[3], 33);
+    assert_eq!(der[4], 0x00);
+
+    let mut trimmed = [0u8; 64];
+    trimmed[0] = 0x00;
+    trimmed[1] = 0x00;
+    trimmed[2] = 0x05;
+    // All-zero `s` stays a single 0x00 byte.
+    let trimmed_der = p1363_p256_to_der(&trimmed).unwrap();
+    assert_eq!(
+        trimmed_der,
+        encode_der_ecdsa_sig(&trimmed[..32], &trimmed[32..64])
+    );
+
+    assert!(matches!(
+        p1363_p256_to_der(&raw[..63]),
+        Err(HwKeyError::Crypto(_))
+    ));
+    let too_long = [0u8; 65];
+    assert!(matches!(
+        p1363_p256_to_der(&too_long),
+        Err(HwKeyError::Crypto(_))
+    ));
 }
