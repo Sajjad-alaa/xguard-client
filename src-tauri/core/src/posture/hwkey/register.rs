@@ -17,7 +17,10 @@ use xguard_client_proto::xguard::client_types::{
     HardwareKeySignaturePurpose,
 };
 
-use super::{HwKeyError, HwKeyPublic, HwKeySigner, is_server_nonce, register_message, rotate_message};
+use super::{
+    HwKeyAttestationData, HwKeyError, HwKeyPublic, HwKeySigner, is_server_nonce, register_message,
+    rotate_message,
+};
 use crate::{
     mfa::MfaError,
     posture::{POSTURE_HTTP_CLIENT, posture_endpoint, read_limited},
@@ -144,12 +147,28 @@ pub async fn request_sign_challenge(
     Ok(response.nonce)
 }
 
-fn attestation_proto(key: &HwKeyPublic) -> Option<HardwareKeyAttestation> {
-    key.attestation.as_ref().map(|att| HardwareKeyAttestation {
+fn attestation_proto_opt(att: Option<&HwKeyAttestationData>) -> Option<HardwareKeyAttestation> {
+    att.map(|att| HardwareKeyAttestation {
         format: att.format.clone(),
         certificate_chain_b64: att.certificate_chain_b64.clone(),
         attestation_object_b64: att.attestation_object_b64.clone(),
     })
+}
+
+async fn resolve_attestation(
+    signer: &dyn HwKeySigner,
+    instance_uuid: &str,
+    nonce: &str,
+    fallback: Option<&HwKeyAttestationData>,
+) -> Option<HardwareKeyAttestation> {
+    match signer.get_attestation(instance_uuid, nonce).await {
+        Ok(Some(att)) => attestation_proto_opt(Some(&att)),
+        Ok(None) => attestation_proto_opt(fallback),
+        Err(err) => {
+            log::warn!("Failed collecting challenge-bound platform attestation for {instance_uuid}: {err}");
+            attestation_proto_opt(fallback)
+        }
+    }
 }
 
 /// Requests a registration challenge nonce and registers the device's hardware P-256 public key
@@ -175,6 +194,13 @@ pub async fn register_hardware_key(
         return Err(RegisterError::Protocol("invalid registration nonce".into()));
     }
 
+    let attestation = resolve_attestation(
+        signer,
+        instance_uuid,
+        &challenge.nonce,
+        key_info.attestation.as_ref(),
+    )
+    .await;
     let proof_msg = register_message(
         device_pubkey,
         &challenge.nonce,
@@ -189,7 +215,7 @@ pub async fn register_hardware_key(
         public_key_spki_b64: BASE64.encode(&key_info.spki_der),
         backing: key_info.backing as i32,
         proof_signature: sig.signature,
-        attestation: attestation_proto(&key_info),
+        attestation,
     };
     post_key_json(proxy_url, "key/register", &req).await
 }
@@ -211,6 +237,13 @@ pub async fn send_rotation(
     if !is_server_nonce(nonce) {
         return Err(RegisterError::Protocol("invalid rotation nonce".into()));
     }
+    let attestation = resolve_attestation(
+        signer,
+        instance_uuid,
+        nonce,
+        new_key.attestation.as_ref(),
+    )
+    .await;
     let proof_msg = register_message(device_pubkey, nonce, new_key.backing, &new_key.fingerprint);
     let proof = signer.sign(instance_uuid, &proof_msg).await?;
     post_key_json(
@@ -224,7 +257,7 @@ pub async fn send_rotation(
             backing: new_key.backing as i32,
             proof_signature: proof.signature,
             old_key_signature,
-            attestation: attestation_proto(new_key),
+            attestation,
         },
     )
     .await

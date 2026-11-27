@@ -2,10 +2,10 @@
 //!
 //! - Linux: TPM 2.0 (`/dev/tpmrm0`) when available, otherwise a software P-256 key in a `0600`
 //!   file under `/etc/xguard/hwkeys`, held by the privileged service.
-//! - Windows: a software P-256 key held by the service (reported as `software`; the NCrypt
-//!   Platform Crypto Provider is not implemented yet).
-//! - macOS: a software P-256 key held by the app (reported as `software`; the Secure Enclave is
-//!   not implemented yet).
+//! - Windows: TPM 2.0 via NCrypt Platform Crypto Provider (`MS_PLATFORM_CRYPTO_PROVIDER`) when
+//!   available, otherwise a software P-256 key held by the service (reported honestly as `software`).
+//! - macOS: Secure Enclave P-256 key in the Data Protection Keychain (`kSecAttrTokenIDSecureEnclave`)
+//!   when available, otherwise a software P-256 key held by the app (reported honestly as `software`).
 //!
 //! On Linux and Windows only the service holds the key and it signs only messages it builds
 //! itself: registration proofs ([`register`]), continuous reports (its monitor loop) and posture
@@ -171,6 +171,42 @@ pub fn encode_der_ecdsa_sig(r: &[u8], s: &[u8]) -> Vec<u8> {
     der.push(u8::try_from(inner.len()).unwrap_or(0xff));
     der.extend_from_slice(&inner);
     der
+}
+
+/// Parses a Windows `BCRYPT_ECCPUBLIC_BLOB` for ECDSA P-256 (`BCRYPT_ECDSA_PUBLIC_P256_MAGIC`)
+/// into a canonical 91-byte SubjectPublicKeyInfo DER key.
+pub fn parse_bcrypt_ecc_p256_public_blob(blob: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+    const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
+    if blob.len() != 72 {
+        return Err(HwKeyError::Crypto(format!(
+            "unexpected BCRYPT_ECCPUBLIC_BLOB length {} (expected 72)",
+            blob.len()
+        )));
+    }
+    let magic = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    let cb_key = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
+    if magic != BCRYPT_ECDSA_PUBLIC_P256_MAGIC || cb_key != 32 {
+        return Err(HwKeyError::Crypto(format!(
+            "unexpected BCRYPT_ECCKEY_BLOB header magic=0x{magic:08x} cbKey={cb_key}"
+        )));
+    }
+    let mut uncompressed = [0u8; 65];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(&blob[8..40]);
+    uncompressed[33..65].copy_from_slice(&blob[40..72]);
+    encode_p256_spki(&uncompressed)
+}
+
+/// Converts a 64-byte IEEE P1363 `(r || s)` ECDSA P-256 signature (from Windows `NCryptSignHash`)
+/// into canonical ASN.1 DER encoding.
+pub fn p1363_p256_to_der(sig: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+    if sig.len() != 64 {
+        return Err(HwKeyError::Crypto(format!(
+            "expected 64-byte P1363 P-256 signature, got {} bytes",
+            sig.len()
+        )));
+    }
+    Ok(encode_der_ecdsa_sig(&sig[..32], &sig[32..64]))
 }
 
 /// Wire string name for a [`HardwareKeyBacking`].
@@ -345,6 +381,17 @@ pub trait HwKeySigner: Send + Sync {
         instance_id: &'a str,
         payload: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<HwKeySig, HwKeyError>> + Send + 'a>>;
+
+    /// Builds a fresh challenge-bound platform attestation (e.g., `TPM2_Certify` or TPM EK cert
+    /// chain) for `instance_id` using Core's registration/rotation `challenge_nonce`.
+    fn get_attestation<'a>(
+        &'a self,
+        _instance_id: &'a str,
+        _challenge_nonce: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<HwKeyAttestationData>, HwKeyError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 enum PlatformBackend {
@@ -427,6 +474,25 @@ impl PlatformHwKeyStore {
             fingerprint,
         })
     }
+
+    /// Synchronous challenge-bound attestation retrieval for daemon / test use.
+    pub fn get_attestation_sync(
+        &self,
+        instance_id: &str,
+        challenge_nonce: &str,
+    ) -> Result<Option<HwKeyAttestationData>, HwKeyError> {
+        validate_instance_id(instance_id)?;
+        match &*self.backend {
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(s) => s.get_attestation(instance_id, challenge_nonce),
+            #[cfg(windows)]
+            PlatformBackend::Windows(s) => s.get_attestation(instance_id, challenge_nonce),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(s) => s.get_attestation(instance_id, challenge_nonce),
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+            PlatformBackend::Software(_) => Ok(None),
+        }
+    }
 }
 
 impl HwKeySigner for PlatformHwKeyStore {
@@ -457,6 +523,24 @@ impl HwKeySigner for PlatformHwKeyStore {
             })
             .await
             .map_err(|err| HwKeyError::Crypto(format!("signing worker failed: {err}")))?
+        })
+    }
+
+    fn get_attestation<'a>(
+        &'a self,
+        instance_id: &'a str,
+        challenge_nonce: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<HwKeyAttestationData>, HwKeyError>> + Send + 'a>>
+    {
+        let backend = Arc::clone(&self.backend);
+        let id = instance_id.to_owned();
+        let nonce = challenge_nonce.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                PlatformHwKeyStore { backend }.get_attestation_sync(&id, &nonce)
+            })
+            .await
+            .map_err(|err| HwKeyError::Crypto(format!("attestation worker failed: {err}")))?
         })
     }
 }

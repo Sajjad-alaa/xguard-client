@@ -72,9 +72,10 @@ windows-service = "0.8"
 windows-sys = { version = "0.61", features = [
     # Core Win32 types
     "Win32_Foundation",
-    # Security descriptors, ACLs, SDDL
+    # Security descriptors, ACLs, SDDL, NCrypt PCP TPM
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     # Named pipes (CreateNamedPipeW)
     "Win32_System_Pipes",
     # HANDLE & file functions
@@ -83,6 +84,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     # Network address change notifications (NotifyAddrChange)
     "Win32_NetworkManagement_IpHelper",
+    # Platform WebAuthn API (webauthn.dll) and window ownership
+    "Win32_Networking_WindowsWebServices",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 wiremock = "0.6"
 wmi = {version = "0.18", default-features = false}

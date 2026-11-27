@@ -4,18 +4,20 @@
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ring::digest;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use xguard_client_proto::xguard::client_types::HardwareKeyBacking;
 
 use super::{
     encode_der_ecdsa_sig, encode_p256_spki,
     software::{ensure_private_dir, write_private_file, SoftwareKeyStore},
-    spki_fingerprint, HwKeyError, HwKeyPublic,
+    spki_fingerprint, HwKeyAttestationData, HwKeyError, HwKeyPublic,
 };
 
 const TPM_DEVICE_PATH: &str = "/dev/tpmrm0";
@@ -27,14 +29,21 @@ const TPM_ST_HASHCHECK: u16 = 0x8024;
 const TPM_RC_SUCCESS: u32 = 0;
 
 const TPM_CC_CREATE_PRIMARY: u32 = 0x0000_0131;
+const TPM_CC_CERTIFY: u32 = 0x0000_0148;
+const TPM_CC_NV_READ: u32 = 0x0000_014E;
 const TPM_CC_CREATE: u32 = 0x0000_0153;
 const TPM_CC_LOAD: u32 = 0x0000_0157;
 const TPM_CC_SIGN: u32 = 0x0000_015D;
 const TPM_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+const TPM_CC_NV_READ_PUBLIC: u32 = 0x0000_0169;
 
 const TPM_RH_OWNER: u32 = 0x4000_0001;
 const TPM_RH_NULL: u32 = 0x4000_0007;
 const TPM_RS_PW: u32 = 0x4000_0009;
+const TPM_NV_ECC_EK_CERT: u32 = 0x01C0_000A;
+const TPM_NV_RSA_EK_CERT: u32 = 0x01C0_0002;
+const NV_READ_CHUNK: usize = 1024;
+const MAX_EK_CERT_BYTES: usize = 8192;
 
 const TPM_ALG_SHA256: u16 = 0x000B;
 const TPM_ALG_AES: u16 = 0x0006;
@@ -271,6 +280,274 @@ impl LinuxTpmKeyStore {
         let der_sig = res?;
         Ok((der_sig, sealed.fingerprint))
     }
+
+    /// Generates a challenge-bound `tpm2_certify` attestation when an enterprise/local AK config
+    /// (`<dir>/ak.json`) exists, or falls back to reading the hardware TPM EK certificate
+    /// (`tpm_ek_cert`) from standard TPM NV indices.
+    pub fn get_attestation(
+        &self,
+        instance_id: &str,
+        challenge_nonce: &str,
+    ) -> Result<Option<HwKeyAttestationData>, HwKeyError> {
+        if !self.use_tpm {
+            return Ok(None);
+        }
+        let sealed = self.load_or_create_tpm_key(instance_id)?;
+        let _guard = self.tpm_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ak) = load_ak_config(&self.dir) {
+            let primary = create_primary(&*self.transport)?;
+            let res = (|| {
+                let key_handle = load_key(
+                    &*self.transport,
+                    primary,
+                    &sealed.priv_blob,
+                    &sealed.pub_blob,
+                )?;
+                let qualifying_data = Sha256::digest(challenge_nonce.as_bytes());
+                let certify_res = certify_key(
+                    &*self.transport,
+                    key_handle,
+                    ak.ak_handle,
+                    &qualifying_data[..],
+                );
+                let _ = flush_context(&*self.transport, key_handle);
+                let (cert_info, sig) = certify_res?;
+                if sealed.pub_blob.len() <= 2 {
+                    return Err(HwKeyError::Tpm("truncated sealed TPM2B_PUBLIC".into()));
+                }
+                let pub_area = &sealed.pub_blob[2..];
+                let cbor = encode_tpm2_certify_cbor(&cert_info, &sig, pub_area);
+                Ok(HwKeyAttestationData {
+                    format: "tpm2_certify".to_owned(),
+                    certificate_chain_b64: ak.chain_b64,
+                    attestation_object_b64: Some(BASE64.encode(cbor)),
+                })
+            })();
+            let _ = flush_context(&*self.transport, primary);
+            return res.map(Some);
+        }
+        Ok(read_ek_certificate(&*self.transport).map(|ek_der| HwKeyAttestationData {
+            format: "tpm_ek_cert".to_owned(),
+            certificate_chain_b64: vec![BASE64.encode(ek_der)],
+            attestation_object_b64: None,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAkConfig {
+    ak_handle: u32,
+    certificate_chain_pem_path: Option<String>,
+    #[serde(default)]
+    certificate_chain_b64: Vec<String>,
+}
+
+struct AkConfig {
+    ak_handle: u32,
+    chain_b64: Vec<String>,
+}
+
+fn parse_pem_certs_b64(pem: &str) -> Vec<String> {
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut current = String::new();
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            current.clear();
+        } else if trimmed == "-----END CERTIFICATE-----" {
+            if in_block && !current.is_empty() {
+                certs.push(current.clone());
+            }
+            in_block = false;
+        } else if in_block {
+            current.push_str(trimmed);
+        }
+    }
+    certs
+}
+
+fn load_ak_config(dir: &Path) -> Option<AkConfig> {
+    let raw = fs::read(dir.join("ak.json")).ok()?;
+    let cfg: RawAkConfig = serde_json::from_slice(&raw).ok()?;
+    let mut chain = if let Some(path) = cfg.certificate_chain_pem_path {
+        let pem = fs::read_to_string(path).ok()?;
+        parse_pem_certs_b64(&pem)
+    } else {
+        Vec::new()
+    };
+    if chain.is_empty() {
+        chain = cfg
+            .certificate_chain_b64
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+    }
+    if chain.is_empty() || cfg.ak_handle == 0 {
+        return None;
+    }
+    Some(AkConfig {
+        ak_handle: cfg.ak_handle,
+        chain_b64: chain,
+    })
+}
+
+fn push_pwap_entry(buf: &mut Vec<u8>) {
+    // handle(4) + nonceSize(2) + sessionAttributes(1) + hmacSize(2) = 9 bytes
+    push_u32(buf, TPM_RS_PW);
+    push_u16(buf, 0);
+    buf.push(0x01); // continueSession
+    push_u16(buf, 0);
+}
+
+fn certify_key(
+    transport: &dyn TpmTransport,
+    object_handle: u32,
+    sign_handle: u32,
+    qualifying_data: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), HwKeyError> {
+    let mut body = Vec::new();
+    push_u32(&mut body, object_handle);
+    push_u32(&mut body, sign_handle);
+    // Two PWAP auth sessions (9 bytes each = 18 bytes) for objectHandle + signHandle.
+    push_u32(&mut body, 18);
+    push_pwap_entry(&mut body);
+    push_pwap_entry(&mut body);
+    push_tpm2b(&mut body, qualifying_data)?;
+    push_u16(&mut body, TPM_ALG_NULL); // inScheme (use AK's signing scheme)
+
+    let rsp = transport.transmit(&build_cmd(TPM_ST_SESSIONS, TPM_CC_CERTIFY, &body))?;
+    let (tag, mut cur) = parse_rsp(&rsp)?;
+    if tag == TPM_ST_SESSIONS {
+        let param_size = take_u32(&mut cur)? as usize;
+        if cur.len() < param_size {
+            return Err(HwKeyError::Tpm("truncated TPM2_Certify parameters".into()));
+        }
+        cur = &cur[..param_size];
+    }
+    let certify_info = take_tpm2b(&mut cur)?.to_vec();
+    let signature = cur.to_vec();
+    if certify_info.is_empty() || signature.is_empty() {
+        return Err(HwKeyError::Tpm("TPM2_Certify returned empty proof".into()));
+    }
+    Ok((certify_info, signature))
+}
+
+fn nv_read_public_size(transport: &dyn TpmTransport, nv_index: u32) -> Result<usize, HwKeyError> {
+    let mut body = Vec::with_capacity(4);
+    push_u32(&mut body, nv_index);
+    let rsp = transport.transmit(&build_cmd(TPM_ST_NO_SESSIONS, TPM_CC_NV_READ_PUBLIC, &body))?;
+    let (_tag, mut cur) = parse_rsp(&rsp)?;
+    let mut nv_pub = take_tpm2b(&mut cur)?;
+    let _index = take_u32(&mut nv_pub)?;
+    let _name_alg = take_u16(&mut nv_pub)?;
+    let _attrs = take_u32(&mut nv_pub)?;
+    let _auth_policy = take_tpm2b(&mut nv_pub)?;
+    let data_size = usize::from(take_u16(&mut nv_pub)?);
+    if data_size == 0 || data_size > MAX_EK_CERT_BYTES {
+        return Err(HwKeyError::Tpm("TPM NV EK certificate size out of range".into()));
+    }
+    Ok(data_size)
+}
+
+fn nv_read_chunk(
+    transport: &dyn TpmTransport,
+    nv_index: u32,
+    size: u16,
+    offset: u16,
+) -> Result<Vec<u8>, HwKeyError> {
+    let mut body = Vec::new();
+    push_u32(&mut body, TPM_RH_OWNER);
+    push_u32(&mut body, nv_index);
+    push_pwap_session(&mut body);
+    push_u16(&mut body, size);
+    push_u16(&mut body, offset);
+
+    let rsp = transport.transmit(&build_cmd(TPM_ST_SESSIONS, TPM_CC_NV_READ, &body))?;
+    let (tag, mut cur) = parse_rsp(&rsp)?;
+    if tag == TPM_ST_SESSIONS {
+        let _param_size = take_u32(&mut cur)?;
+    }
+    Ok(take_tpm2b(&mut cur)?.to_vec())
+}
+
+pub(crate) fn read_ek_certificate(transport: &dyn TpmTransport) -> Option<Vec<u8>> {
+    for nv_index in [TPM_NV_ECC_EK_CERT, TPM_NV_RSA_EK_CERT] {
+        let Ok(total_size) = nv_read_public_size(transport, nv_index) else {
+            continue;
+        };
+        let mut out = Vec::with_capacity(total_size);
+        let mut offset = 0usize;
+        let mut ok = true;
+        while offset < total_size {
+            let chunk_len = (total_size - offset).min(NV_READ_CHUNK);
+            let Ok(chunk) = nv_read_chunk(
+                transport,
+                nv_index,
+                u16::try_from(chunk_len).unwrap_or(1024),
+                u16::try_from(offset).unwrap_or(0),
+            ) else {
+                ok = false;
+                break;
+            };
+            if chunk.is_empty() {
+                ok = false;
+                break;
+            }
+            out.extend_from_slice(&chunk);
+            offset += chunk.len();
+        }
+        if ok && out.first() == Some(&0x30) {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn cbor_head(buf: &mut Vec<u8>, major: u8, len: usize) {
+    let m = major << 5;
+    match len {
+        0..=23 => buf.push(m | (len as u8)),
+        24..=0xff => {
+            buf.push(m | 24);
+            buf.push(len as u8);
+        }
+        0x100..=0xffff => {
+            buf.push(m | 25);
+            buf.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        _ => {
+            buf.push(m | 26);
+            buf.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+    }
+}
+
+fn cbor_text(buf: &mut Vec<u8>, s: &str) {
+    cbor_head(buf, 3, s.len());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn cbor_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    cbor_head(buf, 2, bytes.len());
+    buf.extend_from_slice(bytes);
+}
+
+/// Encodes the CBOR `tpm2_certify` attestation envelope expected by Core.
+#[must_use]
+pub fn encode_tpm2_certify_cbor(cert_info: &[u8], sig: &[u8], pub_area: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + cert_info.len() + sig.len() + pub_area.len());
+    out.push(0xa4); // map(4)
+    cbor_text(&mut out, "ver");
+    cbor_text(&mut out, "2.0");
+    cbor_text(&mut out, "certInfo");
+    cbor_bytes(&mut out, cert_info);
+    cbor_text(&mut out, "sig");
+    cbor_bytes(&mut out, sig);
+    cbor_text(&mut out, "pubArea");
+    cbor_bytes(&mut out, pub_area);
+    out
 }
 
 fn push_u16(buf: &mut Vec<u8>, v: u16) {
