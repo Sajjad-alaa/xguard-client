@@ -36,12 +36,8 @@ use windows_sys::Win32::{
 // Named-pipe name used for IPC between xguard client and windows service.
 pub(super) static PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
 
-/// SDDL defining named pipe ACL:
-/// - `NU` (Network logon) - denied
-/// - `SY` (LocalSystem) - full control
-/// - `BA` (Administrators) - full control
-/// - `IU` (Interactive Users) - read/write
-static SDDL: &str = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+// The pipe's DACL: interactive users may read and write but never create an instance.
+use crate::pipe_acl::SDDL;
 
 /// Authenticated client metadata extracted from the Windows named pipe kernel object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +252,8 @@ fn str_to_wide_null_terminated(s: &str) -> Vec<u16> {
 fn create_secure_pipe(first_instance: bool) -> Result<HANDLE, std::io::Error> {
     debug!("Creating secure named pipe {PIPE_NAME}");
 
-    // Compose SDDL: deny Network logon; SYSTEM & Administrators full access, users read-write.
+    // Deny network logons; SYSTEM and Administrators full access; interactive users read and
+    // write without FILE_CREATE_PIPE_INSTANCE.
     let sddl_wide = str_to_wide_null_terminated(SDDL);
 
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();

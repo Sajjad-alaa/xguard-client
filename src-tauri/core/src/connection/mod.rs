@@ -1,6 +1,7 @@
 pub mod active_connections;
 pub mod active_state;
 pub mod daemon_client;
+pub mod pipe_server;
 pub mod setup;
 
 #[cfg(target_os = "macos")]
