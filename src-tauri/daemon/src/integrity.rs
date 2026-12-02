@@ -5,7 +5,8 @@
 //! installed binaries with it, and reports whether a debugger is attached to itself. A
 //! development build has no manifest and reports "unknown".
 //!
-//! Hashes are cached by file size and modification time, so a scan every minute does not
+//! On Unix, hashes are cached by device, inode, size, modification and change time (`ctime`,
+//! which a file's owner cannot set back), so a scan every minute does not
 //! re-read binaries that did not change.
 //!
 //! Limits, stated plainly:
@@ -17,16 +18,19 @@
 //!   `/proc/<pid>/exe`, Linux only) and checks its debugger state. This catches a modified or
 //!   foreign binary, not code injected into a genuine binary at run time (`LD_PRELOAD`,
 //!   `ptrace` by the same user), and the pid is checked shortly after the connection was made.
-//! - Windows and macOS: the caller is not checked (not implemented here).
+//! - Windows: the caller's image must be an executable in the service's install folder and,
+//!   in a release build, match the manifest (hashed on every check: Windows offers no change
+//!   counter the file's writer cannot reset, so nothing is cached). macOS: not checked.
 
-#[cfg(not(unix))]
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(unix)]
 use std::{
     collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
 };
 
 use sha2::{Digest, Sha256};
@@ -67,14 +71,11 @@ fn search_dirs() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 type CacheKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
-#[cfg(not(unix))]
-type CacheKey = (PathBuf, u64, Option<SystemTime>);
 
 #[cfg(unix)]
 type CacheEntry = String;
-#[cfg(not(unix))]
-type CacheEntry = (Instant, String);
 
+#[cfg(unix)]
 static HASH_CACHE: LazyLock<Mutex<HashMap<CacheKey, CacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -128,22 +129,18 @@ fn sha256_file(path: &Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
-        const NON_UNIX_CACHE_TTL: Duration = Duration::from_secs(60);
-        let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
-        if let Some((at, hash)) = HASH_CACHE.lock().ok()?.get(&key) {
-            if at.elapsed() < NON_UNIX_CACHE_TTL {
-                return Some(hash.clone());
-            }
-        }
-        let hash = hash_reader(file)?;
-        if let Ok(mut cache) = HASH_CACHE.lock() {
-            if cache.len() > 64 {
-                cache.clear();
-            }
-            cache.insert(key, (Instant::now(), hash.clone()));
-        }
-        Some(hash)
+        // Windows has no cheap change counter that a file's writer cannot reset (size and
+        // timestamps can be restored with SetFileTime), so the file is hashed on every read.
+        let _ = meta;
+        hash_reader(file)
     }
+}
+
+/// SHA-256 of a file (Windows: the caller's executable image, which cannot be modified while
+/// the process runs).
+#[must_use]
+pub fn sha256_of_file(path: &Path) -> Option<String> {
+    sha256_file(path)
 }
 
 /// Checks `manifest` against the files found in `dirs`: `None` without a manifest, otherwise

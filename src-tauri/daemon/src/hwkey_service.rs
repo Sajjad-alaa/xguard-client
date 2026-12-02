@@ -27,7 +27,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tonic::Status;
-use tracing::{debug, info, warn};
+#[cfg(unix)]
+use tracing::debug;
+use tracing::{info, warn};
 use url::Url;
 use xguard_client_core::posture::{
     hwkey::{
@@ -133,12 +135,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The process on the other end of the socket or named pipe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub uid: u32,
     pub gid: u32,
     pub pid: Option<i32>,
     pub is_admin: bool,
+    /// Stable identity of the caller's account, recorded as the owner of what it creates:
+    /// `uid:<n>` on Unix, the user SID (`S-1-5-21-...`) on Windows.
+    pub owner: String,
+    /// The caller belongs to the user at the machine's console: Windows: its session is the
+    /// active console session; Linux: its uid is the active user of `seat0` (true when logind
+    /// reports no active user, for example on a headless machine).
+    pub console: bool,
+    /// Windows: the caller's executable (`QueryFullProcessImageNameW`).
+    pub image_path: Option<String>,
 }
 
 impl Peer {
@@ -158,15 +169,26 @@ impl Peer {
     /// The peer of a request on the service's local socket or named pipe.
     #[cfg(unix)]
     pub fn of<T>(request: &tonic::Request<T>) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(peer) = request.extensions().get::<Self>() {
+            return Some(peer.clone());
+        }
         let info = request
             .extensions()
             .get::<tonic::transport::server::UdsConnectInfo>()?;
         let cred = info.peer_cred?;
+        #[cfg(target_os = "linux")]
+        let console = linux_console_uid().is_none_or(|uid| uid == cred.uid());
+        #[cfg(not(target_os = "linux"))]
+        let console = true;
         Some(Self {
             uid: cred.uid(),
             gid: cred.gid(),
             pid: cred.pid(),
             is_admin: cred.uid() == 0,
+            owner: format!("uid:{}", cred.uid()),
+            console,
+            image_path: None,
         })
     }
 
@@ -175,13 +197,16 @@ impl Peer {
         let info = request
             .extensions()
             .get::<Option<crate::named_pipe::WindowsPeerInfo>>()
-            .copied()
+            .cloned()
             .flatten()?;
         Some(Self {
             uid: if info.is_admin { 0 } else { 1000 },
             gid: 0,
             pid: i32::try_from(info.pid).ok(),
             is_admin: info.is_admin,
+            owner: info.sid,
+            console: info.console,
+            image_path: info.image_path,
         })
     }
 
@@ -189,6 +214,69 @@ impl Peer {
     pub fn of<T>(_request: &tonic::Request<T>) -> Option<Self> {
         None
     }
+}
+
+/// The uid of the user active on `seat0`, from systemd-logind's runtime state.
+#[cfg(target_os = "linux")]
+fn linux_console_uid() -> Option<u32> {
+    let state = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    parse_seat_active_uid(&state)
+}
+
+/// `ACTIVE_UID=<n>` from a logind seat state file.
+#[must_use]
+pub fn parse_seat_active_uid(state: &str) -> Option<u32> {
+    state
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ACTIVE_UID="))
+        .and_then(|uid| uid.trim().parse().ok())
+}
+
+/// Who may act on something another caller created.
+///
+/// Without peer enforcement (unit tests) everyone may. Otherwise the owner recorded at creation
+/// and administrators (root, LocalSystem, elevated Administrators) may; an object without a
+/// recorded owner (created before owners were recorded) only administrators.
+#[must_use]
+pub fn may_act_on(policy: &PeerPolicy, peer: Option<&Peer>, owner: Option<&str>) -> bool {
+    if matches!(policy, PeerPolicy::Trusted) {
+        return true;
+    }
+    let Some(peer) = peer else {
+        return false;
+    };
+    peer.is_privileged() || owner.is_some_and(|owner| owner == peer.owner)
+}
+
+/// Machine-wide network changes (a tunnel that captures the default route, or one that
+/// changes the system's DNS servers) are allowed only to administrators and to the user at
+/// the console. Another interactive user (a second RDP or fast-user-switching session) can
+/// still bring up split tunnels without DNS.
+#[must_use]
+pub fn may_change_machine_network(policy: &PeerPolicy, peer: Option<&Peer>) -> bool {
+    match policy {
+        PeerPolicy::Trusted => true,
+        PeerPolicy::Enforce { .. } => peer.is_some_and(|peer| peer.is_privileged() || peer.console),
+    }
+}
+
+/// Windows: the caller's executable must be an `.exe` directly in the service's install
+/// folder (writable only by administrators). Paths are compared case-insensitively after
+/// stripping `\\?\`.
+#[must_use]
+pub fn caller_image_in_install_dir(image: &str, install_dir: &str) -> bool {
+    let image = xguard_client_core::connection::pipe_server::normalize_windows_path(image);
+    let dir = xguard_client_core::connection::pipe_server::normalize_windows_path(install_dir);
+    let dir = dir.trim_end_matches('\\');
+    let Some((parent, file)) = image.rsplit_once('\\') else {
+        return false;
+    };
+    !dir.is_empty()
+        && !image.starts_with("\\\\")
+        && parent == dir
+        && file.len() > 4
+        && file.ends_with(".exe")
+        && !file.contains(':')
 }
 
 /// How callers are checked.
@@ -234,7 +322,7 @@ fn peer_in_group(peer: &Peer, gid: u32) -> bool {
         })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn peer_in_group(peer: &Peer, gid: u32) -> bool {
     peer.gid == gid
 }
@@ -314,7 +402,34 @@ pub fn authorize_peer(
             );
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = group_gid;
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let image = peer.image_path.as_deref().unwrap_or_default();
+        if !caller_image_in_install_dir(image, &install_dir) {
+            warn!(
+                "Refused {rpc} from pid {:?}: {image} is not an XGuard executable in {install_dir}",
+                peer.pid
+            );
+            return Err(Status::permission_denied("caller not allowed"));
+        }
+        if !manifest.is_empty() {
+            let ok = crate::integrity::sha256_of_file(std::path::Path::new(image))
+                .is_some_and(|hash| manifest.iter().any(|(_, expected)| *expected == hash));
+            if !ok {
+                warn!(
+                    "Refused {rpc} from pid {:?}: {image} does not match this release",
+                    peer.pid
+                );
+                return Err(Status::permission_denied("caller not allowed"));
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (group_gid, manifest);
     }

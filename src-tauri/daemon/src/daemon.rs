@@ -69,8 +69,8 @@ use xguard_client_proto::xguard::client_types::{
 use crate::{
     config::Config,
     hwkey_service::{
-        authorize_admin, authorize_peer, peer_integrity, HwKeyService, InstanceRegistry, Peer,
-        PeerPolicy,
+        authorize_admin, authorize_peer, may_act_on, may_change_machine_network, peer_integrity,
+        HwKeyService, InstanceRegistry, Peer, PeerPolicy,
     },
     VERSION,
 };
@@ -157,9 +157,69 @@ impl FactsSource for DaemonFacts {
     }
 }
 
+/// Who created each interface or monitor (`None`: created without a known peer, for example
+/// in unit tests). See [`may_act_on`].
+type Owners<K> = Mutex<HashMap<K, Option<String>>>;
+
+fn owner_of<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: &K) -> Option<Option<String>> {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
+fn set_owner<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: K, owner: Option<String>) {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, owner);
+}
+
+fn remove_owner<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: &K) {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(key);
+}
+
+/// Whether a tunnel routes (at least) half of the IPv4 space or 1/16 of the IPv6 space. This
+/// covers `0.0.0.0/0` and `::/0` and the split-default variants (`0.0.0.0/1` +
+/// `128.0.0.0/1`, four `/2`s, ...), which capture the machine's traffic just the same.
+pub(crate) fn captures_default_route(config: &InterfaceConfiguration) -> bool {
+    use std::net::IpAddr;
+    let mut v4: u64 = 0;
+    let mut v6: u128 = 0;
+    let mut seen = std::collections::HashSet::new();
+    for mask in config.peers.iter().flat_map(|peer| &peer.allowed_ips) {
+        if !seen.insert((mask.address, mask.cidr)) {
+            continue;
+        }
+        match mask.address {
+            IpAddr::V4(_) => {
+                let host_bits = 32u32.saturating_sub(u32::from(mask.cidr.min(32)));
+                v4 = v4.saturating_add(1u64 << host_bits);
+            }
+            IpAddr::V6(_) => {
+                let host_bits = 128u32.saturating_sub(u32::from(mask.cidr.min(128)));
+                v6 = v6.saturating_add(if host_bits >= 128 {
+                    u128::MAX
+                } else {
+                    1u128 << host_bits
+                });
+            }
+        }
+    }
+    v4 >= 1u64 << 31 || v6 >= 1u128 << 124
+}
+
 pub(crate) struct DaemonService {
     // Map of running `WGApi`s; key is interface name.
     wgapis: Arc<RwLock<HashMap<IfName, WG>>>,
+    /// The account that created each interface.
+    interface_owners: Owners<IfName>,
+    /// The account that started each posture monitor.
+    monitor_owners: Owners<(String, i64)>,
     stats_period: Duration,
     stat_tasks: Arc<Mutex<HashMap<IfName, JoinHandle<()>>>>,
     /// Service-location tunnels, kept apart from the app's tunnels.
@@ -202,6 +262,8 @@ impl DaemonService {
         let registry = Arc::new(InstanceRegistry::open(&dir));
         Self {
             wgapis: Arc::new(RwLock::new(HashMap::new())),
+            interface_owners: Mutex::new(HashMap::new()),
+            monitor_owners: Mutex::new(HashMap::new()),
             stats_period,
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
@@ -227,6 +289,30 @@ impl DaemonService {
 
     fn authorize<T>(&self, request: &tonic::Request<T>, rpc: &str) -> Result<Option<Peer>, Status> {
         authorize_peer(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
+    }
+
+    /// The caller may act on an interface or monitor owned by `owner`.
+    fn check_owner(
+        &self,
+        peer: Option<&Peer>,
+        owner: Option<&str>,
+        rpc: &str,
+    ) -> Result<(), Status> {
+        if may_act_on(&self.peer_policy, peer, owner) {
+            return Ok(());
+        }
+        warn!(
+            "Refused {rpc} from {:?}: owned by another user",
+            peer.map(|peer| peer.owner.as_str())
+        );
+        Err(Status::permission_denied(
+            "this belongs to another user; only its owner or an administrator may change it",
+        ))
+    }
+
+    /// Non-administrators see only what they own.
+    fn sees(&self, peer: Option<&Peer>, owner: Option<&str>) -> bool {
+        may_act_on(&self.peer_policy, peer, owner)
     }
 
     fn authorize_admin<T>(
@@ -478,7 +564,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<CreateInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "CreateInterface")?;
+        let peer = self.authorize(&request, "CreateInterface")?;
         debug!("Received a request to create a new interface");
         let request = request.into_inner();
         let mut config: InterfaceConfiguration = request
@@ -502,6 +588,30 @@ impl DesktopDaemonService for DaemonService {
                     format!("Invalid MTU {mtu}: expected 576..=9200"),
                 ));
             }
+        }
+
+        // Machine-wide changes: a full tunnel or system DNS servers. Only administrators and the
+        // user at the console may make them (another logged-in user could otherwise redirect the
+        // console user's traffic or DNS).
+        let mut normalized = config.clone();
+        normalize_allowed_ips(&mut normalized);
+        let full_tunnel = captures_default_route(&normalized);
+        let sets_dns = request
+            .dns
+            .as_deref()
+            .is_some_and(|dns| !dns.trim().is_empty());
+        if (full_tunnel || sets_dns)
+            && !may_change_machine_network(&self.peer_policy, peer.as_ref())
+        {
+            warn!(
+                "Refused CreateInterface {ifname} from {:?}: full tunnel ({full_tunnel}) or DNS \
+                 ({sets_dns}) outside the console session",
+                peer.as_ref().map(|peer| peer.owner.as_str())
+            );
+            return Err(Status::permission_denied(
+                "only an administrator or the user at the console may create a tunnel that routes \
+                 all traffic or changes DNS",
+            ));
         }
 
         let _span = info_span!("create_interface", interface_name = &ifname).entered();
@@ -545,6 +655,11 @@ impl DesktopDaemonService for DaemonService {
             }
         }
         wgapis_map.insert(ifname.clone(), wgapi);
+        set_owner(
+            &self.interface_owners,
+            ifname.clone(),
+            peer.map(|peer| peer.owner),
+        );
 
         debug!("Finished creating a new interface {ifname}");
         Ok(Response::new(()))
@@ -554,12 +669,14 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<RemoveInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "RemoveInterface")?;
+        let peer = self.authorize(&request, "RemoveInterface")?;
         debug!("Received a request to remove an interface");
         let request = request.into_inner();
         let ifname = request.interface_name;
         let _span = info_span!("remove_interface", interface_name = &ifname).entered();
         debug!("Removing interface {ifname}");
+        let owner = owner_of(&self.interface_owners, &ifname).flatten();
+        self.check_owner(peer.as_ref(), owner.as_deref(), "RemoveInterface")?;
 
         // The session on this interface ended: stop its posture monitor (quarantined devices
         // keep reporting to lift the quarantine).
@@ -586,6 +703,7 @@ impl DesktopDaemonService for DaemonService {
             };
             wgapi
         };
+        remove_owner(&self.interface_owners, &ifname);
 
         #[cfg(not(windows))]
         {
@@ -614,9 +732,11 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<ReadInterfaceDataRequest>,
     ) -> Result<Response<Self::ReadInterfaceDataStream>, Status> {
-        self.authorize(&request, "ReadInterfaceData")?;
+        let peer = self.authorize(&request, "ReadInterfaceData")?;
         let request = request.into_inner();
         let ifname = request.interface_name.clone();
+        let owner = owner_of(&self.interface_owners, &ifname).flatten();
+        self.check_owner(peer.as_ref(), owner.as_deref(), "ReadInterfaceData")?;
         debug!(
             "Received a request to start a new network usage stats data stream for interface \
             {ifname}"
@@ -723,8 +843,9 @@ impl DesktopDaemonService for DaemonService {
 
     async fn verify_client_integrity(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ClientIntegrityResponse>, Status> {
+        self.authorize(&request, "VerifyClientIntegrity")?;
         debug!("Received VerifyClientIntegrity request");
         let (binaries_intact, mismatched) =
             tokio::task::spawn_blocking(crate::integrity::verify_installed)
@@ -742,11 +863,12 @@ impl DesktopDaemonService for DaemonService {
 
     async fn list_interfaces(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ListInterfacesResponse>, Status> {
+        let peer = self.authorize(&request, "ListInterfaces")?;
         debug!("Received ListInterfaces request");
 
-        // Collect interface names under a brief lock.
+        // Collect interface names under a brief lock; non-administrators see their own.
         let ifnames = {
             let Ok(wgapis_map) = self.wgapis.read() else {
                 error!("Failed to acquire read lock for WGApis");
@@ -754,6 +876,13 @@ impl DesktopDaemonService for DaemonService {
             };
             wgapis_map.keys().cloned().collect::<Vec<_>>()
         };
+        let ifnames: Vec<_> = ifnames
+            .into_iter()
+            .filter(|ifname| {
+                let owner = owner_of(&self.interface_owners, ifname).flatten();
+                self.sees(peer.as_ref(), owner.as_deref())
+            })
+            .collect();
 
         // Read each interface's data, acquiring and releasing the lock per interface
         // so that write operations (create/remove) can interleave.
@@ -799,8 +928,13 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<PostureMonitorRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "StartPostureMonitor")?;
+        let peer = self.authorize(&request, "StartPostureMonitor")?;
         let target = posture_target(request.into_inner())?;
+        let key = (target.instance_id.clone(), target.location_id);
+        // Replacing a running monitor stops it: only its owner (or an administrator) may.
+        if let Some(owner) = owner_of(&self.monitor_owners, &key) {
+            self.check_owner(peer.as_ref(), owner.as_deref(), "StartPostureMonitor")?;
+        }
         // Only instances the service registered itself, at the URL and with the device key it
         // registered; an unknown instance is registered first (with Core's confirmation).
         if self
@@ -843,6 +977,20 @@ impl DesktopDaemonService for DaemonService {
             warn!("Refused a posture monitor request from the app: {err}");
             Status::invalid_argument(err)
         })?;
+        {
+            let running: std::collections::HashSet<(String, i64)> = self
+                .posture
+                .list()
+                .into_iter()
+                .map(|status| (status.instance_id, status.location_id))
+                .collect();
+            let mut owners = self
+                .monitor_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owners.retain(|key, _| running.contains(key));
+            owners.insert(key, peer.map(|peer| peer.owner));
+        }
         info!("Started continuous posture monitoring for location {location}");
         Ok(Response::new(()))
     }
@@ -851,8 +999,25 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<StopPostureMonitorRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "StopPostureMonitor")?;
+        let peer = self.authorize(&request, "StopPostureMonitor")?;
         let request = request.into_inner();
+        let key = (request.instance_id.clone(), request.location_id);
+        match owner_of(&self.monitor_owners, &key) {
+            Some(owner) => {
+                self.check_owner(peer.as_ref(), owner.as_deref(), "StopPostureMonitor")?;
+            }
+            // A running monitor without a recorded owner: only an administrator may stop it.
+            None if self
+                .posture
+                .list()
+                .iter()
+                .any(|status| status.instance_id == key.0 && status.location_id == key.1) =>
+            {
+                self.check_owner(peer.as_ref(), None, "StopPostureMonitor")?;
+            }
+            None => {}
+        }
+        remove_owner(&self.monitor_owners, &key);
         if self.posture.stop(&request.instance_id, request.location_id) {
             info!(
                 "Stopped continuous posture monitoring for location {}",
@@ -864,11 +1029,20 @@ impl DesktopDaemonService for DaemonService {
 
     async fn list_posture_monitors(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ListPostureMonitorsResponse>, Status> {
-        Ok(Response::new(ListPostureMonitorsResponse {
-            monitors: self.posture.list(),
-        }))
+        let peer = self.authorize(&request, "ListPostureMonitors")?;
+        let monitors = self
+            .posture
+            .list()
+            .into_iter()
+            .filter(|status| {
+                let key = (status.instance_id.clone(), status.location_id);
+                let owner = owner_of(&self.monitor_owners, &key).flatten();
+                self.sees(peer.as_ref(), owner.as_deref())
+            })
+            .collect();
+        Ok(Response::new(ListPostureMonitorsResponse { monitors }))
     }
 
     async fn get_hardware_key(
@@ -1542,14 +1716,7 @@ mod tests {
         let enforce = PeerPolicy::Enforce {
             group_gid: Some(4242),
         };
-        let peer = |uid, gid, pid| {
-            Some(Peer {
-                uid,
-                gid,
-                pid,
-                is_admin: uid == 0,
-            })
-        };
+        let peer = |uid, gid, pid| Some(test_peer(uid, gid, pid));
         // Tests calling the RPCs directly have no peer.
         assert!(authorize_peer(&PeerPolicy::Trusted, None, &[], "Rpc").is_ok());
         // The real socket always has one.
@@ -1576,6 +1743,268 @@ mod tests {
         let integrity = peer_integrity(peer(1000, 4242, Some(own_pid)).as_ref(), &other);
         assert_eq!(integrity.executable_ok, Some(false));
         assert_eq!(integrity.traced, Some(false));
+    }
+
+    fn test_peer(uid: u32, gid: u32, pid: Option<i32>) -> Peer {
+        Peer {
+            uid,
+            gid,
+            pid,
+            is_admin: uid == 0,
+            owner: format!("uid:{uid}"),
+            console: true,
+            image_path: None,
+        }
+    }
+
+    fn as_peer<T>(message: T, peer: &Peer) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.extensions_mut().insert(peer.clone());
+        request
+    }
+
+    #[test]
+    fn full_tunnel_detection_covers_split_default_routes() {
+        use std::str::FromStr;
+        use xguard_wireguard_rs::{key::Key, net::IpAddrMask, peer::Peer as WgPeer};
+        let config = |ips: &[&str]| {
+            let mut peer =
+                WgPeer::new(Key::from_str("MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=").unwrap());
+            peer.allowed_ips = ips
+                .iter()
+                .map(|ip| IpAddrMask::from_str(ip).unwrap())
+                .collect();
+            InterfaceConfiguration {
+                name: "wg0".into(),
+                prvkey: String::new(),
+                addresses: vec![],
+                port: 0,
+                peers: vec![peer],
+                mtu: None,
+                fwmark: None,
+            }
+        };
+        for full in [
+            &["0.0.0.0/0"][..],
+            &["::/0"],
+            &["0.0.0.0/1", "128.0.0.0/1"],
+            &["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"],
+            &["10.0.0.0/8", "0.0.0.0/1"],
+            &["2000::/3"],
+            &["2000::/4", "3000::/4"],
+        ] {
+            assert!(captures_default_route(&config(full)), "{full:?}");
+        }
+        for split in [
+            &["10.0.0.0/8"][..],
+            &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
+            &["fd00::/8"],
+            &["0.0.0.0/2"],
+            // The same network listed twice is counted once.
+            &["0.0.0.0/2", "0.0.0.0/2"],
+        ] {
+            assert!(!captures_default_route(&config(split)), "{split:?}");
+        }
+    }
+
+    #[test]
+    fn ownership_and_console_rules() {
+        use crate::hwkey_service::{may_act_on, may_change_machine_network};
+        let enforce = PeerPolicy::Enforce {
+            group_gid: Some(4242),
+        };
+        let alice = test_peer(1000, 4242, None);
+        let mut bob = test_peer(1001, 4242, None);
+        let root = test_peer(0, 0, None);
+        assert!(may_act_on(&enforce, Some(&alice), Some("uid:1000")));
+        assert!(!may_act_on(&enforce, Some(&bob), Some("uid:1000")));
+        assert!(may_act_on(&enforce, Some(&root), Some("uid:1000")));
+        // Nothing recorded (created before owners were recorded): administrators only.
+        assert!(!may_act_on(&enforce, Some(&alice), None));
+        assert!(may_act_on(&enforce, Some(&root), None));
+        assert!(!may_act_on(&enforce, None, Some("uid:1000")));
+        assert!(may_act_on(&PeerPolicy::Trusted, None, None));
+
+        assert!(may_change_machine_network(&enforce, Some(&alice)));
+        bob.console = false;
+        assert!(!may_change_machine_network(&enforce, Some(&bob)));
+        assert!(may_change_machine_network(&enforce, Some(&root)));
+        assert!(!may_change_machine_network(&enforce, None));
+
+        assert_eq!(
+            crate::hwkey_service::parse_seat_active_uid("# logind\nACTIVE=c2\nACTIVE_UID=1000\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            crate::hwkey_service::parse_seat_active_uid("ACTIVE=\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_caller_image_must_be_in_the_install_folder() {
+        use crate::hwkey_service::caller_image_in_install_dir;
+        let dir = r"C:\Program Files\XGuard";
+        assert!(caller_image_in_install_dir(
+            r"C:\Program Files\XGuard\xguard-client.exe",
+            dir
+        ));
+        assert!(caller_image_in_install_dir(
+            r"\\?\c:\program files\xguard\XGUARD-CLI.EXE",
+            r"C:\Program Files\XGuard\"
+        ));
+        for bad in [
+            r"C:\Users\mallory\xguard-client.exe",
+            r"C:\Program Files\XGuard\sub\xguard-client.exe",
+            r"C:\Program Files\XGuardEvil\xguard-client.exe",
+            r"\\attacker\share\Program Files\XGuard\xguard-client.exe",
+            r"C:\Program Files\XGuard\xguard-client.dll",
+            r"C:\Program Files\XGuard\.exe",
+            "",
+        ] {
+            assert!(!caller_image_in_install_dir(bad, dir), "accepted {bad:?}");
+        }
+        assert!(!caller_image_in_install_dir(
+            r"C:\Program Files\XGuard\xguard-client.exe",
+            ""
+        ));
+    }
+
+    /// Attack: a second interactive user removes the console user's tunnel, stops their
+    /// posture monitor, reads their monitors and brings up a full tunnel with their own DNS.
+    #[tokio::test]
+    async fn other_users_cannot_touch_interfaces_or_monitors_they_do_not_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf())
+            .with_peer_policy(PeerPolicy::Enforce {
+                group_gid: Some(4242),
+            });
+        pin(&service, "http://127.0.0.1:9");
+        let alice = test_peer(1000, 4242, None);
+        let mut mallory = test_peer(1001, 4242, None);
+        mallory.console = false;
+        let root = test_peer(0, 0, None);
+
+        // Alice's tunnel (recorded as created by her).
+        set_owner(
+            &service.interface_owners,
+            "wg0".into(),
+            Some(alice.owner.clone()),
+        );
+        let remove = || RemoveInterfaceRequest {
+            interface_name: "wg0".into(),
+            endpoint: String::new(),
+        };
+        let err = service
+            .remove_interface(as_peer(remove(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .read_interface_data(as_peer(
+                ReadInterfaceDataRequest {
+                    interface_name: "wg0".into(),
+                },
+                &mallory,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // The owner and root get past the ownership check (the interface itself is not real).
+        for peer in [&alice, &root] {
+            let err = service
+                .remove_interface(as_peer(remove(), peer))
+                .await
+                .unwrap_err();
+            assert_ne!(err.code(), Code::PermissionDenied);
+            set_owner(
+                &service.interface_owners,
+                "wg0".into(),
+                Some(alice.owner.clone()),
+            );
+        }
+
+        // Full tunnel or DNS from outside the console session: refused before anything changes.
+        let wg_config = |allowed: &str| xguard_client_proto::xguard::client::v1::InterfaceConfig {
+            name: "wg7".into(),
+            prvkey: "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=".into(),
+            address: "10.6.0.2/32".into(),
+            port: 0,
+            peers: vec![xguard_client_proto::xguard::client::v1::Peer {
+                public_key: <xguard_wireguard_rs::key::Key as std::str::FromStr>::from_str(
+                    "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=",
+                )
+                .unwrap()
+                .to_lower_hex(),
+                allowed_ips: vec![allowed.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (allowed, dns) in [
+            ("0.0.0.0/0", None),
+            ("0.0.0.0/1", None),
+            ("10.6.0.0/24", Some("10.6.0.1".to_string())),
+        ] {
+            let err = service
+                .create_interface(as_peer(
+                    CreateInterfaceRequest {
+                        config: Some(wg_config(allowed)),
+                        dns,
+                        ..Default::default()
+                    },
+                    &mallory,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{allowed}");
+        }
+
+        // Alice's posture monitor.
+        let mut request = posture_request("http://127.0.0.1:9");
+        request.interface_name = String::new();
+        service
+            .start_posture_monitor(as_peer(request.clone(), &alice))
+            .await
+            .unwrap();
+        let stop = || StopPostureMonitorRequest {
+            instance_id: INSTANCE.into(),
+            location_id: 3,
+        };
+        let err = service
+            .stop_posture_monitor(as_peer(stop(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // Replacing it would stop it too.
+        let err = service
+            .start_posture_monitor(as_peer(request.clone(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let list = |peer: &Peer| {
+            let request = as_peer((), peer);
+            let service = &service;
+            async move {
+                service
+                    .list_posture_monitors(request)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .monitors
+                    .len()
+            }
+        };
+        assert_eq!(list(&mallory).await, 0);
+        assert_eq!(list(&alice).await, 1);
+        assert_eq!(list(&root).await, 1);
+        service
+            .stop_posture_monitor(as_peer(stop(), &alice))
+            .await
+            .unwrap();
+        assert!(service.posture.list().is_empty());
+        service.posture.stop_all();
     }
 
     #[tokio::test]
@@ -1631,6 +2060,30 @@ mod tests {
             .get_hardware_key(tonic::Request::new(GetHardwareKeyRequest {
                 instance_id: INSTANCE.into(),
             }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // The read RPCs are authorized too.
+        let err = service
+            .verify_client_integrity(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .list_interfaces(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .list_posture_monitors(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // A caller outside the XGuard group is refused as well.
+        let outsider = test_peer(1002, 1002, None);
+        let err = service
+            .list_interfaces(as_peer((), &outsider))
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied);

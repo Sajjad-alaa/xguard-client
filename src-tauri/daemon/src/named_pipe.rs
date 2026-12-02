@@ -15,7 +15,10 @@ use tracing::{debug, error, info, warn};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        },
         CreateWellKnownSid, EqualSid, GetTokenInformation, TokenElevation, TokenGroups, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
@@ -28,8 +31,11 @@ use windows_sys::Win32::{
             CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
         },
-        RemoteDesktop::ProcessIdToSessionId,
-        Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+        RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+        Threading::{
+            OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
 
@@ -40,11 +46,17 @@ pub(super) static PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
 use crate::pipe_acl::SDDL;
 
 /// Authenticated client metadata extracted from the Windows named pipe kernel object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowsPeerInfo {
     pub pid: u32,
     pub is_admin: bool,
     pub session_id: u32,
+    /// The caller's user SID (`S-1-5-21-...`), recorded as the owner of what it creates.
+    pub sid: String,
+    /// The caller runs in the active console session.
+    pub console: bool,
+    /// The caller's executable (Win32 path).
+    pub image_path: Option<String>,
 }
 
 /// Tonic-compatible wrapper around a Windows named pipe server handle.
@@ -167,6 +179,56 @@ fn token_is_elevated_admin(token: HANDLE) -> bool {
     })
 }
 
+/// The token user's SID as a string (`S-1-5-...`).
+fn token_user_sid(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 4096 {
+        return None;
+    }
+    // u64 storage keeps TOKEN_USER (pointer-aligned) correctly aligned.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let mut wide: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) } == 0 || wide.is_null() {
+        return None;
+    }
+    let len = (0..256)
+        .take_while(|&i| unsafe { *wide.add(i) } != 0)
+        .count();
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(wide, len) }).ok();
+    unsafe {
+        LocalFree(wide.cast());
+    }
+    sid.filter(|sid| sid.starts_with("S-1-"))
+}
+
+/// The process's executable (Win32 path).
+fn process_image(process: HANDLE) -> Option<String> {
+    let mut image = vec![0u16; 1024];
+    let mut len = u32::try_from(image.len()).ok()?;
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, image.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return None;
+    }
+    image.truncate(len as usize);
+    String::from_utf16(&image).ok()
+}
+
 fn query_pipe_peer(pipe: HANDLE) -> Option<WindowsPeerInfo> {
     let mut pid = 0u32;
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
@@ -197,10 +259,19 @@ fn query_pipe_peer(pipe: HANDLE) -> Option<WindowsPeerInfo> {
         warn!("Rejected unprivileged session-0 named pipe client pid {pid}");
         return None;
     }
+    let Some(sid) = token_user_sid(token) else {
+        warn!("Failed to read the user SID of named pipe client pid {pid}");
+        return None;
+    };
+    // 0xFFFFFFFF: no console session attached (for example during a session switch).
+    let console_session = unsafe { WTSGetActiveConsoleSessionId() };
     Some(WindowsPeerInfo {
         pid,
         is_admin,
         session_id,
+        sid,
+        console: console_session != u32::MAX && console_session == session_id,
+        image_path: process_image(proc_handle),
     })
 }
 
