@@ -6,7 +6,14 @@
 //! - continuous posture reports, in its own monitor loop, over facts it collected;
 //! - posture connect and MFA start messages it builds over facts it collected and a nonce Core
 //!   issued ([`HwKeyService::sign_start`]). The caller passes only the instance, location,
-//!   purpose, nonce and the location's probe config (whose digest is part of the signed facts).
+//!   purpose and nonce.
+//!
+//! The service evaluates only probe configs Core delivered to the service itself
+//! ([`ServerProbes`]): the location configs it polls from the pinned Edge URL when the app
+//! registers the instance or starts a monitor, and the configs Core sends with posture
+//! challenges. A probe config in a `SignDeviceStart` request is only cross-checked and never
+//! evaluated, so a local caller cannot use the service (running as SYSTEM / root) to test
+//! registry values or file paths of its choosing.
 //!
 //! Instances become known to the service only through its own registration with Core
 //! ([`InstanceRegistry`], a root-owned `0600` file next to the keys): the proxy URL and device
@@ -50,6 +57,10 @@ use xguard_client_proto::xguard::{
 
 /// Instances one service registers at most.
 const MAX_INSTANCES: usize = 64;
+/// Locations kept per instance in [`ServerProbes`].
+const MAX_LOCATIONS_PER_INSTANCE: usize = 256;
+/// A poll of the instance's configuration younger than this is reused.
+const SERVER_PROBES_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_TOKEN_LEN: usize = 256;
 const MAX_PUBKEY_LEN: usize = 128;
 const MAX_PROBE_ENTRIES: usize = 512;
@@ -62,6 +73,81 @@ pub struct RegisteredInstance {
     pub device_pubkey: String,
     pub fingerprint: String,
     pub backing: String,
+}
+
+/// Probe configs Core delivered for each location (keyed by Core's location id), per
+/// registered instance. In memory: refilled from Edge after a restart.
+#[derive(Default)]
+pub struct ServerProbes {
+    entries: Mutex<HashMap<String, InstanceProbes>>,
+}
+
+#[derive(Default)]
+struct InstanceProbes {
+    polled_at: Option<std::time::Instant>,
+    locations: HashMap<i64, PostureProbeConfig>,
+}
+
+impl ServerProbes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, InstanceProbes>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The probe set Core configured for a location, if the service has received it.
+    #[must_use]
+    pub fn get(&self, instance_id: &str, location_id: i64) -> Option<PostureProbeConfig> {
+        self.lock()
+            .get(instance_id)
+            .and_then(|entry| entry.locations.get(&location_id))
+            .cloned()
+    }
+
+    /// Records the config Core sent with a posture challenge for one location.
+    pub fn record_location(
+        &self,
+        instance_id: &str,
+        location_id: i64,
+        probes: &PostureProbeConfig,
+    ) {
+        let Ok(probes) = validate_probes(probes) else {
+            warn!("Ignored an oversized probe config from Core for location {location_id}");
+            return;
+        };
+        let mut entries = self.lock();
+        if !entries.contains_key(instance_id) && entries.len() >= MAX_INSTANCES {
+            return;
+        }
+        let entry = entries.entry(instance_id.to_owned()).or_default();
+        if entry.locations.contains_key(&location_id)
+            || entry.locations.len() < MAX_LOCATIONS_PER_INSTANCE
+        {
+            entry.locations.insert(location_id, probes);
+        }
+    }
+
+    /// Replaces an instance's configs with a fresh poll of its configuration.
+    pub fn replace_instance(&self, instance_id: &str, locations: HashMap<i64, PostureProbeConfig>) {
+        let mut entries = self.lock();
+        if !entries.contains_key(instance_id) && entries.len() >= MAX_INSTANCES {
+            return;
+        }
+        entries.insert(
+            instance_id.to_owned(),
+            InstanceProbes {
+                polled_at: Some(std::time::Instant::now()),
+                locations,
+            },
+        );
+    }
+
+    fn polled_recently(&self, instance_id: &str) -> bool {
+        self.lock()
+            .get(instance_id)
+            .and_then(|entry| entry.polled_at)
+            .is_some_and(|at| at.elapsed() < SERVER_PROBES_MAX_AGE)
+    }
 }
 
 /// The service's own record of the instances it registered its key with.
@@ -512,18 +598,63 @@ pub fn apply_peer_integrity(
 pub struct HwKeyService {
     pub(crate) store: Arc<PlatformHwKeyStore>,
     pub(crate) registry: Arc<InstanceRegistry>,
+    /// Probe configs Core delivered, the only ones the service evaluates.
+    pub(crate) server_probes: Arc<ServerProbes>,
     /// One registration at a time (no duplicate registrations racing each other).
     register_lock: tokio::sync::Mutex<()>,
 }
 
 impl HwKeyService {
     #[must_use]
-    pub fn new(store: Arc<PlatformHwKeyStore>, registry: Arc<InstanceRegistry>) -> Self {
+    pub fn new(
+        store: Arc<PlatformHwKeyStore>,
+        registry: Arc<InstanceRegistry>,
+        server_probes: Arc<ServerProbes>,
+    ) -> Self {
         Self {
             store,
             registry,
+            server_probes,
             register_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Polls the configuration of a registered instance from its pinned Edge URL (with the
+    /// device's polling token) and keeps each location's probe config. A poll younger than
+    /// [`SERVER_PROBES_MAX_AGE`] is reused; on failure the previous configs stay.
+    pub async fn refresh_server_probes(
+        &self,
+        instance_id: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let entry = self
+            .registry
+            .get(instance_id)
+            .ok_or("the instance is not registered with the service")?;
+        if token.is_empty() || token.len() > MAX_TOKEN_LEN {
+            return Err("invalid device token".into());
+        }
+        if self.server_probes.polled_recently(instance_id) {
+            return Ok(());
+        }
+        let poll = xguard_client_core::config_sync::fetch_config(&entry.proxy_url, token, None)
+            .await
+            .map_err(|err| err.to_string())?;
+        let xguard_client_core::config_sync::PollOutcome::Changed(config) = poll.outcome else {
+            return Err("Edge answered a full poll with not-modified".into());
+        };
+        let mut locations = HashMap::new();
+        for location in config.configs.iter().take(MAX_LOCATIONS_PER_INSTANCE) {
+            let probes = location.posture_probes.clone().unwrap_or_default();
+            let probes = validate_probes(&probes).map_err(|status| status.message().to_owned())?;
+            locations.insert(location.network_id, probes);
+        }
+        info!(
+            "Fetched the posture configuration of {} location(s) for instance {instance_id}",
+            locations.len()
+        );
+        self.server_probes.replace_instance(instance_id, locations);
+        Ok(())
     }
 
     /// Registers the service's key for an instance with Core (or confirms it, or completes a
@@ -658,6 +789,42 @@ impl HwKeyService {
         Ok(entry)
     }
 
+    /// The probe set to evaluate for a signed start: the one Core delivered for the location.
+    /// The request's probe config is only validated and cross-checked by custom-check id.
+    fn probes_for_start(
+        &self,
+        request: &SignDeviceStartRequest,
+    ) -> Result<PostureProbeConfig, Status> {
+        let requested = request.probes.as_ref().map(validate_probes).transpose()?;
+        let stored = self
+            .server_probes
+            .get(&request.instance_id, request.location_id)
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "the service has no posture configuration from XGuard for this location yet; \
+                     register the instance (or connect again) so the service can fetch it",
+                )
+            })?;
+        if let Some(requested) = requested {
+            let id = xguard_client_core::posture::custom_checks::canonical_probe_id;
+            let known: std::collections::HashSet<String> =
+                stored.custom_checks.iter().map(id).collect();
+            let unknown = requested
+                .custom_checks
+                .iter()
+                .filter(|check| !known.contains(&id(check)))
+                .count();
+            if unknown > 0 {
+                warn!(
+                    "SignDeviceStart for location {} listed {unknown} custom check(s) Core did not \
+                     configure; they are not evaluated",
+                    request.location_id
+                );
+            }
+        }
+        Ok(stored)
+    }
+
     /// Collects the facts (when asked) and signs a posture connect or MFA start over Core's
     /// nonce, for a registered instance.
     pub async fn sign_start(
@@ -677,7 +844,7 @@ impl HwKeyService {
         }
         let entry = self.known_instance(&request.instance_id, None, None)?;
         let mut facts = if request.collect_facts {
-            let probes = validate_probes(&request.probes.unwrap_or_default())?;
+            let probes = self.probes_for_start(&request)?;
             Some(apply_peer_integrity(
                 facts_source.collect(probes).await,
                 integrity,

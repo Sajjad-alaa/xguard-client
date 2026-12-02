@@ -70,7 +70,7 @@ use crate::{
     config::Config,
     hwkey_service::{
         authorize_admin, authorize_peer, may_act_on, may_change_machine_network, peer_integrity,
-        HwKeyService, InstanceRegistry, Peer, PeerPolicy,
+        HwKeyService, InstanceRegistry, Peer, PeerPolicy, ServerProbes,
     },
     VERSION,
 };
@@ -260,6 +260,8 @@ impl DaemonService {
     pub(crate) fn with_key_dir(stats_period: Duration, dir: std::path::PathBuf) -> Self {
         let hwkey = Arc::new(PlatformHwKeyStore::open_in(dir.clone()));
         let registry = Arc::new(InstanceRegistry::open(&dir));
+        let server_probes = Arc::new(ServerProbes::default());
+        let sink_probes = Arc::clone(&server_probes);
         Self {
             wgapis: Arc::new(RwLock::new(HashMap::new())),
             interface_owners: Mutex::new(HashMap::new()),
@@ -268,12 +270,21 @@ impl DaemonService {
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
             service_locations: None,
-            posture: Arc::new(Monitors::new_with_signer(
-                Arc::new(DaemonFacts),
-                MonitorOptions::default(),
-                Some(hwkey.clone()),
+            posture: Arc::new(
+                Monitors::new_with_signer(
+                    Arc::new(DaemonFacts),
+                    MonitorOptions::default(),
+                    Some(hwkey.clone()),
+                )
+                .with_probe_sink(Arc::new(move |instance, location, probes| {
+                    sink_probes.record_location(instance, location, probes);
+                })),
+            ),
+            keys: Arc::new(HwKeyService::new(
+                Arc::clone(&hwkey),
+                registry,
+                server_probes,
             )),
-            keys: Arc::new(HwKeyService::new(Arc::clone(&hwkey), registry)),
             hwkey,
             peer_policy: PeerPolicy::Trusted,
             manifest: Arc::new(crate::integrity::manifest()),
@@ -972,6 +983,30 @@ impl DesktopDaemonService for DaemonService {
                 Some(&target.pubkey),
             )?;
         }
+        // Evaluate only what Core configured for this location: the config the service polled
+        // from the pinned Edge URL or received with a challenge, never the caller's.
+        let mut target = target;
+        if self
+            .keys
+            .server_probes
+            .get(&target.instance_id, target.location_id)
+            .is_none()
+        {
+            if let Err(err) = self
+                .keys
+                .refresh_server_probes(&target.instance_id, &target.token)
+                .await
+            {
+                debug!("Could not fetch the posture configuration from Edge: {err}");
+            }
+        }
+        // Without a stored config the monitor starts empty; Core sends the location's probes
+        // with the first challenge, before the first scan.
+        target.probes = self
+            .keys
+            .server_probes
+            .get(&target.instance_id, target.location_id)
+            .unwrap_or_default();
         let location = target.location_name.clone();
         self.posture.start(target).map_err(|err| {
             warn!("Refused a posture monitor request from the app: {err}");
@@ -1074,10 +1109,17 @@ impl DesktopDaemonService for DaemonService {
         request: tonic::Request<RegisterHardwareKeyRequest>,
     ) -> Result<Response<RegisterHardwareKeyResponse>, Status> {
         self.authorize(&request, "RegisterHardwareKey")?;
-        self.keys
-            .register(request.into_inner())
-            .await
-            .map(Response::new)
+        let request = request.into_inner();
+        let (instance_id, token) = (request.instance_id.clone(), request.token.clone());
+        let response = self.keys.register(request).await?;
+        if response.state == RegisterHardwareKeyState::Registered as i32 {
+            // The app registers before every signed start: fetch the location probe configs
+            // the service will evaluate (reused for 30 seconds).
+            if let Err(err) = self.keys.refresh_server_probes(&instance_id, &token).await {
+                warn!("Could not fetch the posture configuration of instance {instance_id}: {err}");
+            }
+        }
+        Ok(Response::new(response))
     }
 
     async fn sign_device_start(
@@ -1528,6 +1570,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
         pin(&service, "https://edge.example.com");
+        // The config Core delivered for location 4 (with a challenge).
+        service.keys.server_probes.record_location(
+            INSTANCE,
+            4,
+            &PostureProbeConfig {
+                forbidden_processes: vec!["NGROK".into()],
+                ..Default::default()
+            },
+        );
         let nonce = "b".repeat(64);
         let response = service
             .keys
@@ -1538,8 +1589,9 @@ mod tests {
                     purpose: Purpose::PostureConnect as i32,
                     nonce: nonce.clone(),
                     collect_facts: true,
+                    // The caller's config is never evaluated.
                     probes: Some(PostureProbeConfig {
-                        forbidden_processes: vec!["NGROK".into()],
+                        forbidden_processes: vec!["caller-chosen".into()],
                         trusted_root_sha256: vec![],
                         ..Default::default()
                     }),
@@ -1568,6 +1620,111 @@ mod tests {
             ),
             &response.hardware_signature.unwrap().signature,
         );
+    }
+
+    /// Attack: a local caller passes its own probe config (a registry value or a file path it
+    /// cannot read) to SignDeviceStart and learns the result from the facts the service
+    /// collected as SYSTEM / root. The service evaluates only Core's config for the location.
+    #[tokio::test]
+    async fn sign_device_start_evaluates_only_server_delivered_probes() {
+        use wiremock::{
+            matchers::{body_partial_json, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        use xguard_client_proto::xguard::client_types::{
+            DeviceConfig, DeviceConfigResponse, HardwareKeySignaturePurpose as Purpose,
+            PostureCustomCheck, PostureCustomCheckKind,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
+        let edge = MockServer::start().await;
+        pin(&service, &edge.uri());
+        let secret_probe = PostureCustomCheck {
+            kind: PostureCustomCheckKind::FileExists as i32,
+            path: Some("/root/.ssh/id_ed25519".into()),
+            ..Default::default()
+        };
+        let request = || SignDeviceStartRequest {
+            instance_id: INSTANCE.into(),
+            location_id: 4,
+            purpose: Purpose::PostureConnect as i32,
+            nonce: "e".repeat(64),
+            collect_facts: true,
+            probes: Some(PostureProbeConfig {
+                forbidden_processes: vec!["attacker".into()],
+                custom_checks: vec![secret_probe.clone()],
+                ..Default::default()
+            }),
+        };
+        // Nothing from Core yet: nothing is collected for the caller.
+        let err = service
+            .sign_device_start(tonic::Request::new(request()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+
+        // The service polls the instance's configuration from the pinned Edge URL itself.
+        let config = DeviceConfigResponse {
+            configs: vec![
+                DeviceConfig {
+                    network_id: 4,
+                    posture_probes: Some(PostureProbeConfig {
+                        forbidden_processes: vec!["frpc".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                DeviceConfig {
+                    network_id: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/poll"))
+            .and(body_partial_json(
+                serde_json::json!({"token": "polling-token"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "device_config": config })),
+            )
+            .expect(1)
+            .mount(&edge)
+            .await;
+        service
+            .keys
+            .refresh_server_probes(INSTANCE, "polling-token")
+            .await
+            .unwrap();
+        // A second refresh within 30 seconds reuses the poll (the mock expects one call).
+        service
+            .keys
+            .refresh_server_probes(INSTANCE, "polling-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            service.keys.server_probes.get(INSTANCE, 5),
+            Some(PostureProbeConfig::default())
+        );
+
+        let response = service
+            .keys
+            .sign_start(request(), &FakeFacts, Default::default())
+            .await
+            .unwrap();
+        let facts = response.facts.unwrap();
+        // Core's watchlist was evaluated, the caller's never.
+        assert_eq!(facts.process_watchlist_digest.as_deref(), Some("frpc"));
+        assert!(facts.custom_check_results.is_empty());
+        assert!(response.hardware_signature.is_some());
+        // An unregistered instance is never polled.
+        assert!(service
+            .keys
+            .refresh_server_probes("11111111-2222-3333-4444-555555555555", "t")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
