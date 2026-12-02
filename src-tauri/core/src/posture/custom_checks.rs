@@ -25,10 +25,10 @@ use super::probe_parse::{self, RunningProcess};
 
 const MAX_HASH_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PLIST_BYTES: u64 = 2 * 1024 * 1024;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const MAX_DETAIL_LEN: usize = 512;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn cap_detail(s: impl Into<String>) -> String {
     let s = s.into();
     s.chars().take(MAX_DETAIL_LEN).collect()
@@ -263,6 +263,34 @@ pub fn expand_safe_path(raw: &str) -> Option<String> {
 
 #[must_use]
 pub fn expand_safe_path_with_context(raw: &str, service_context: bool) -> Option<String> {
+    expand_safe_path_for_os(raw, service_context, cfg!(windows))
+}
+
+/// Validates and expands a server-delivered path for the given OS family.
+///
+/// Rules (both before and after environment expansion):
+/// - no control characters, no `..` segment, at most 512 bytes;
+/// - never two leading separators in any combination (`\\`, `//`, `/\`, `\/`): Windows treats
+///   all of them as UNC or device-namespace prefixes (`\\host\share`, `\\.\pipe\x`,
+///   `\\?\`), which would make the SYSTEM service authenticate to a remote host or open a
+///   pipe that impersonates it;
+/// - no NT object-manager prefix (`\??\`);
+/// - Windows: only a drive-letter path `X:\...` (forward slashes are normalised to `\`), and
+///   no legacy DOS device name (`CON`, `NUL`, `COM1`, ...) as a path segment;
+/// - Unix: only an absolute `/...` path.
+#[must_use]
+pub fn expand_safe_path_for_os(raw: &str, service_context: bool, windows: bool) -> Option<String> {
+    expand_safe_path_impl(raw, service_context, windows, &|var| {
+        std::env::var(var).ok()
+    })
+}
+
+fn expand_safe_path_impl(
+    raw: &str,
+    service_context: bool,
+    windows: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 512
@@ -304,21 +332,66 @@ pub fn expand_safe_path_with_context(raw: &str, service_context: bool) -> Option
         let home = home_dir_string()?;
         join_clean(&home, rest)
     } else {
-        expand_windows_env_prefix(trimmed)
+        expand_windows_env_prefix(trimmed, env)
     };
 
-    if expanded.split(['/', '\\']).any(|seg| seg == "..") || has_disallowed_prefix(&expanded) {
+    if expanded.len() > 1024
+        || expanded.chars().any(char::is_control)
+        || expanded.split(['/', '\\']).any(|seg| seg == "..")
+        || has_disallowed_prefix(&expanded)
+    {
         return None;
     }
-    is_absolute_clean(&expanded).then_some(expanded)
+    if windows {
+        let normalized = expanded.replace('/', "\\");
+        (is_windows_drive_path(&normalized) && !has_dos_device_segment(&normalized))
+            .then_some(normalized)
+    } else {
+        expanded.starts_with('/').then_some(expanded)
+    }
 }
 
+const fn is_separator(c: u8) -> bool {
+    c == b'/' || c == b'\\'
+}
+
+/// True for any path Windows would parse as UNC, device namespace or NT object path.
 fn has_disallowed_prefix(path: &str) -> bool {
-    path.starts_with("\\\\")
-        || path.starts_with("//")
-        || path.starts_with(r"\\?\")
-        || path.starts_with(r"\\.\")
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && is_separator(bytes[0]) && is_separator(bytes[1]))
         || path.starts_with(r"\??\")
+        || path.starts_with(r"/??/")
+        || path.starts_with(r"\??/")
+        || path.starts_with(r"/??\")
+}
+
+/// `X:\` followed by a path, where `X` is an ASCII letter.
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && !path[2..].contains(':')
+        && !(bytes.len() >= 4 && is_separator(bytes[3]))
+}
+
+/// Legacy DOS device names resolve to `\\.\<name>` in any directory on older Windows.
+fn has_dos_device_segment(path: &str) -> bool {
+    path.split('\\').skip(1).any(|seg| {
+        let base = seg
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', ':'])
+            .to_ascii_uppercase();
+        matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit())
+    })
 }
 
 fn home_dir_string() -> Option<String> {
@@ -334,7 +407,7 @@ fn join_clean(base: &str, rest: &str) -> String {
     format!("{base}{sep}{rest}")
 }
 
-fn expand_windows_env_prefix(raw: &str) -> String {
+fn expand_windows_env_prefix(raw: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
     let upper = raw.to_ascii_uppercase();
     let table: &[(&str, &str, &str)] = &[
         ("%PROGRAMFILES%\\", "ProgramFiles", r"C:\Program Files"),
@@ -360,25 +433,11 @@ fn expand_windows_env_prefix(raw: &str) -> String {
     ];
     for &(prefix, var, fallback) in table {
         if upper.starts_with(prefix) {
-            let val = std::env::var(var).unwrap_or_else(|_| fallback.to_owned());
+            let val = env(var).unwrap_or_else(|| fallback.to_owned());
             return join_clean(&val, &raw[prefix.len()..]);
         }
     }
     raw.to_owned()
-}
-
-fn is_absolute_clean(path: &str) -> bool {
-    if has_disallowed_prefix(path) {
-        return false;
-    }
-    if path.starts_with('/') {
-        return true;
-    }
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// Decodes Windows Security Center `AntiVirusProduct.productState` DWORD into
@@ -667,31 +726,103 @@ enum SafeOpenError {
     InvalidOrUnreadable,
 }
 
-fn open_regular_file_safe(path: &Path, max_bytes: u64) -> Result<fs::File, SafeOpenError> {
+/// Windows: only local drives (fixed, removable, CD-ROM, RAM disk). A mapped network drive
+/// would make the service authenticate to the remote host.
+#[cfg(windows)]
+fn windows_drive_is_local(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+    const DRIVE_RAMDISK: u32 = 6;
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    let root: Vec<u16> = [u16::from(bytes[0]), u16::from(b':'), u16::from(b'\\'), 0].to_vec();
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(
+        kind,
+        DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM | DRIVE_RAMDISK
+    )
+}
+
+/// Opens `path` without following a final reparse point and, on Windows, with an anonymous
+/// security quality of service (so a named-pipe server reached through the path cannot
+/// impersonate the service) and only on local drives. `metadata_only` opens with
+/// `FILE_READ_ATTRIBUTES` and backup semantics, which also opens directories.
+fn open_path_safe(path: &Path, metadata_only: bool) -> Result<fs::File, SafeOpenError> {
+    if expand_safe_path_for_os(&path.to_string_lossy(), false, cfg!(windows)).is_none() {
+        return Err(SafeOpenError::InvalidOrUnreadable);
+    }
+    #[cfg(windows)]
+    if !windows_drive_is_local(path) {
+        return Err(SafeOpenError::InvalidOrUnreadable);
+    }
     let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
     {
+        let _ = metadata_only;
         use std::os::unix::fs::OpenOptionsExt;
+        opts.read(true);
         opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SECURITY_ANONYMOUS,
+            SECURITY_SQOS_PRESENT,
         };
-        opts.custom_flags(
-            FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-        );
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
+        if metadata_only {
+            opts.access_mode(FILE_READ_ATTRIBUTES);
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        } else {
+            opts.read(true);
+        }
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        opts.custom_flags(flags);
     }
-    let file = opts.open(path).map_err(|err| {
+    opts.open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             SafeOpenError::NotFound
         } else {
             SafeOpenError::InvalidOrUnreadable
         }
-    })?;
+    })
+}
+
+/// Metadata of `path` read through [`open_path_safe`] on Windows. On Unix a plain `stat`
+/// (no open, so device nodes and FIFOs are never opened just to test existence).
+fn safe_metadata(path: &Path) -> Result<fs::Metadata, SafeOpenError> {
+    #[cfg(windows)]
+    {
+        open_path_safe(path, true)?
+            .metadata()
+            .map_err(|_| SafeOpenError::InvalidOrUnreadable)
+    }
+    #[cfg(not(windows))]
+    {
+        if expand_safe_path_for_os(&path.to_string_lossy(), false, false).is_none() {
+            return Err(SafeOpenError::InvalidOrUnreadable);
+        }
+        fs::metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                SafeOpenError::NotFound
+            } else {
+                SafeOpenError::InvalidOrUnreadable
+            }
+        })
+    }
+}
+
+fn open_regular_file_safe(path: &Path, max_bytes: u64) -> Result<fs::File, SafeOpenError> {
+    let file = open_path_safe(path, false)?;
     let meta = file
         .metadata()
         .map_err(|_| SafeOpenError::InvalidOrUnreadable)?;
@@ -707,10 +838,10 @@ pub fn check_file_exists(raw_path: &str) -> (PostureCheckOutcome, Option<String>
     let Some(expanded) = expand_safe_path(raw_path) else {
         return (PostureCheckOutcome::Unknown, None);
     };
-    if Path::new(&expanded).exists() {
-        (PostureCheckOutcome::True, None)
-    } else {
-        (PostureCheckOutcome::False, None)
+    match safe_metadata(Path::new(&expanded)) {
+        Ok(_) => (PostureCheckOutcome::True, None),
+        Err(SafeOpenError::NotFound) => (PostureCheckOutcome::False, None),
+        Err(SafeOpenError::InvalidOrUnreadable) => (PostureCheckOutcome::Unknown, None),
     }
 }
 
@@ -768,20 +899,23 @@ pub fn check_file_version(
         return (PostureCheckOutcome::Unknown, None);
     };
     let path = Path::new(&expanded);
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return (PostureCheckOutcome::False, None);
+    let meta = match safe_metadata(path) {
+        Ok(meta) => meta,
+        Err(SafeOpenError::NotFound) => return (PostureCheckOutcome::False, None),
+        Err(SafeOpenError::InvalidOrUnreadable) => return (PostureCheckOutcome::Unknown, None),
     };
+    let is_regular = |p: &Path| safe_metadata(p).is_ok_and(|m| m.file_type().is_file());
     // macOS bundle directory: `<app>.app/Contents/Info.plist`
-    let plist_candidate = if path.is_dir() {
+    let plist_candidate = if meta.is_dir() {
         let contents_plist = path.join("Contents").join("Info.plist");
-        if contents_plist.is_file() {
+        if is_regular(&contents_plist) {
             Some(contents_plist)
         } else {
             let direct = path.join("Info.plist");
-            direct.is_file().then_some(direct)
+            is_regular(&direct).then_some(direct)
         }
-    } else if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
-        // Non-regular special files (FIFOs, sockets, device nodes) must never be opened.
+    } else if !meta.file_type().is_file() {
+        // Special files (FIFOs, sockets, device nodes, Windows reparse points) are never read.
         return (PostureCheckOutcome::Unknown, None);
     } else if path.file_name().is_some_and(|n| n == "Info.plist") {
         Some(path.to_path_buf())
@@ -1689,13 +1823,17 @@ defender_sig_age=2\n";
                 expand_safe_path_with_context(user_path, true).is_none(),
                 "expected None in service context for {user_path:?}"
             );
+            // `%VAR%` prefixes are Windows paths; `~` and `$HOME` expand to this OS's home.
+            let windows = user_path.starts_with('%');
             assert!(
-                expand_safe_path_with_context(user_path, false).is_some(),
+                expand_safe_path_for_os(user_path, false, windows).is_some(),
                 "expected Some in user context for {user_path:?}"
             );
         }
-        let expanded = expand_safe_path("%ProgramFiles%\\Corp\\agent.exe").unwrap();
-        assert!(expanded.contains("Corp\\agent.exe"));
+        let expanded =
+            expand_safe_path_for_os("%ProgramFiles%\\Corp\\agent.exe", false, true).unwrap();
+        assert!(expanded.ends_with("Corp\\agent.exe"));
+        assert!(!expanded.contains('/'));
         assert_eq!(
             expand_safe_path("/usr/bin/falcon-sensor").as_deref(),
             Some("/usr/bin/falcon-sensor")
@@ -1742,6 +1880,127 @@ defender_sig_age=2\n";
         );
         assert_eq!(
             check_file_version(fifo_str, "1.0.0").0,
+            PostureCheckOutcome::Unknown
+        );
+    }
+
+    /// Attack: a server (or a local caller) delivers `/\attacker\share\x` or `/\.\pipe\x`.
+    /// Windows parses any two leading separators as UNC / device namespace, so the SYSTEM
+    /// service would authenticate to the attacker (NTLM coercion) or connect to a pipe whose
+    /// server impersonates it.
+    #[test]
+    fn custom_check_paths_reject_mixed_separator_unc_and_device_bypasses() {
+        let attacks = [
+            r"/\attacker\share\x.exe",
+            r"\/attacker/share/x.exe",
+            r"/\.\pipe\xguard_daemon",
+            r"\/.\pipe\x",
+            r"/\?\C:\Windows\System32\cmd.exe",
+            r"/\?\UNC\attacker\share",
+            r"\\attacker\share",
+            r"//attacker/share",
+            r"\\.\pipe\x",
+            r"\\?\C:\x",
+            r"\??\C:\x",
+            r"/??/C:/x",
+            r"  /\attacker\share",
+        ];
+        for windows in [true, false] {
+            for service in [true, false] {
+                for bad in attacks {
+                    assert!(
+                        expand_safe_path_for_os(bad, service, windows).is_none(),
+                        "accepted {bad:?} (windows={windows}, service={service})"
+                    );
+                }
+            }
+        }
+        // Windows accepts only drive-letter paths, normalised to backslashes.
+        assert_eq!(
+            expand_safe_path_for_os("C:/Program Files/Corp/agent.exe", true, true).as_deref(),
+            Some(r"C:\Program Files\Corp\agent.exe")
+        );
+        for bad in [
+            "/etc/passwd",
+            r"\Windows\System32\cmd.exe",
+            "C:relative.exe",
+            r"C:\\attacker\share",
+            r"C:\x\file.txt:stream",
+            r"C:\Users\Public\CON",
+            r"C:\Temp\nul.txt",
+            r"C:\Temp\COM1",
+            r"C:\Temp\lpt9.log",
+            r"1:\x",
+        ] {
+            assert!(
+                expand_safe_path_for_os(bad, true, true).is_none(),
+                "windows accepted {bad:?}"
+            );
+        }
+        // Unix accepts only absolute paths.
+        assert!(expand_safe_path_for_os(r"C:\x", true, false).is_none());
+        assert!(expand_safe_path_for_os(r"/\x", true, false).is_none());
+        assert_eq!(
+            expand_safe_path_for_os("/opt/corp/agent", true, false).as_deref(),
+            Some("/opt/corp/agent")
+        );
+        // An environment variable that expands to a UNC or device path is rejected too.
+        for evil in [r"\\attacker\share", r"/\attacker\share", r"\\.\pipe"] {
+            let env = |var: &str| (var == "ProgramData").then(|| evil.to_owned());
+            assert!(
+                expand_safe_path_impl(r"%ProgramData%\Corp\x.exe", true, true, &env).is_none(),
+                "accepted expansion to {evil:?}"
+            );
+        }
+        let env = |var: &str| (var == "ProgramData").then(|| r"D:\Data".to_owned());
+        assert_eq!(
+            expand_safe_path_impl(r"%ProgramData%\Corp\x.exe", true, true, &env).as_deref(),
+            Some(r"D:\Data\Corp\x.exe")
+        );
+        // None of the evaluators touches such a path: the result is Unknown, never False.
+        for bad in [r"/\attacker\share\x.exe", r"/\.\pipe\x"] {
+            assert_eq!(check_file_exists(bad).0, PostureCheckOutcome::Unknown);
+            assert_eq!(
+                check_file_hash(bad, &"00".repeat(32)).0,
+                PostureCheckOutcome::Unknown
+            );
+            assert_eq!(
+                check_file_version(bad, "1.0").0,
+                PostureCheckOutcome::Unknown
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_version_reads_bundle_plist_through_safe_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Corp.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(
+            app.join("Contents").join("Info.plist"),
+            br#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>5.2.1</string></dict></plist>"#,
+        )
+        .unwrap();
+        let app_str = app.to_str().unwrap();
+        assert_eq!(
+            check_file_version(app_str, "5.0").0,
+            PostureCheckOutcome::True
+        );
+        assert_eq!(
+            check_file_version(app_str, "6.0").0,
+            PostureCheckOutcome::False
+        );
+        let missing = dir.path().join("Missing.app");
+        assert_eq!(
+            check_file_version(missing.to_str().unwrap(), "1.0").0,
+            PostureCheckOutcome::False
+        );
+        // A directory with no plist is Unknown, not readable as a PE file.
+        let empty = dir.path().join("Empty.app");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            check_file_version(empty.to_str().unwrap(), "1.0").0,
             PostureCheckOutcome::Unknown
         );
     }
