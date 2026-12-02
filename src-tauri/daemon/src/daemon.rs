@@ -69,7 +69,7 @@ use xguard_client_proto::xguard::client_types::{
 use crate::{
     config::Config,
     hwkey_service::{
-        authorize_admin, authorize_peer, may_act_on, may_change_machine_network, peer_integrity,
+        authorize_peer, may_act_on, may_change_machine_network, may_use_instance, peer_integrity,
         HwKeyService, InstanceRegistry, Peer, PeerPolicy, ServerProbes,
     },
     VERSION,
@@ -321,17 +321,93 @@ impl DaemonService {
         ))
     }
 
+    /// The caller may use a registered instance (see [`may_use_instance`]); unknown instances
+    /// are left to the RPC's own checks.
+    fn check_instance_owner(
+        &self,
+        instance_id: &str,
+        peer: Option<&Peer>,
+        rpc: &str,
+    ) -> Result<(), Status> {
+        let Some(entry) = self.keys.registry.get(instance_id) else {
+            return Ok(());
+        };
+        if may_use_instance(&self.peer_policy, peer, entry.owner.as_deref()) {
+            return Ok(());
+        }
+        warn!("Refused {rpc} for instance {instance_id}: registered by another user");
+        Err(Status::permission_denied(
+            "the instance is registered by another user",
+        ))
+    }
+
     /// Non-administrators see only what they own.
     fn sees(&self, peer: Option<&Peer>, owner: Option<&str>) -> bool {
         may_act_on(&self.peer_policy, peer, owner)
     }
 
-    fn authorize_admin<T>(
+    /// Administrators, or every caller when peers are not enforced (unit tests).
+    fn is_admin_caller(&self, peer: Option<&Peer>) -> bool {
+        matches!(self.peer_policy, PeerPolicy::Trusted) || peer.is_some_and(Peer::is_privileged)
+    }
+
+    /// Service locations from an unprivileged caller: only for an instance the service
+    /// registered and the caller owns, and only exactly what Core configured, which the service
+    /// polls from the pinned Edge URL itself with the request's device token.
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn check_service_locations_from_user(
         &self,
-        request: &tonic::Request<T>,
-        rpc: &str,
-    ) -> Result<Option<Peer>, Status> {
-        authorize_admin(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
+        request: &SaveServiceLocationsRequest,
+        instance: &StoredInstance,
+        peer: Option<&Peer>,
+    ) -> Result<(), Status> {
+        let proxy_url = Url::parse(&request.proxy_url)
+            .map_err(|_| Status::invalid_argument("invalid proxy URL"))?;
+        let entry = self.keys.known_instance(
+            &instance.instance_id,
+            Some(&proxy_url),
+            Some(&request.device_pubkey),
+        )?;
+        if entry.owner.as_deref() != peer.map(|peer| peer.owner.as_str()) {
+            // Unowned records are claimed through RegisterHardwareKey first.
+            warn!(
+                "Refused service locations for instance {}: not registered by the caller",
+                instance.instance_id
+            );
+            return Err(Status::permission_denied(
+                "the instance is not registered by this user",
+            ));
+        }
+        let token = request
+            .token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| Status::invalid_argument("the device token is required"))?;
+        if let Err(err) = self
+            .keys
+            .refresh_server_probes(&instance.instance_id, token)
+            .await
+        {
+            warn!("Could not fetch the configuration to check service locations: {err}");
+        }
+        let (server, force_all) = self
+            .keys
+            .server_probes
+            .server_locations(&instance.instance_id)
+            .ok_or_else(|| {
+                Status::unavailable("the service could not fetch the configuration from XGuard")
+            })?;
+        instance
+            .check_against_server(&server, force_all)
+            .map_err(|err| {
+                warn!(
+                    "Refused service locations for instance {}: {err}",
+                    instance.instance_id
+                );
+                Status::permission_denied(format!(
+                    "service locations differ from the server's configuration: {err}"
+                ))
+            })
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -501,12 +577,16 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<SaveServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize_admin(&request, "SaveServiceLocations")?;
+        let peer = self.authorize(&request, "SaveServiceLocations")?;
         let request = request.into_inner();
         let instance = StoredInstance::from_request(&request).map_err(|err| {
             warn!("Refused service locations from the app: {err}");
             Status::invalid_argument(err.to_string())
         })?;
+        if !self.is_admin_caller(peer.as_ref()) {
+            self.check_service_locations_from_user(&request, &instance, peer.as_ref())
+                .await?;
+        }
         let Some(manager) = &self.service_locations else {
             return Err(Status::unavailable("service locations are not running"));
         };
@@ -533,9 +613,12 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<DeleteServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize_admin(&request, "DeleteServiceLocations")?;
+        let peer = self.authorize(&request, "DeleteServiceLocations")?;
         let instance_id = validate_instance_id(&request.into_inner().instance_id)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        // The owner may always remove its instance's service locations (and so stop stale
+        // always-on tunnels); records from before owners were kept, by any authorized caller.
+        self.check_instance_owner(&instance_id, peer.as_ref(), "DeleteServiceLocations")?;
         let Some(manager) = &self.service_locations else {
             return Ok(Response::new(()));
         };
@@ -959,13 +1042,17 @@ impl DesktopDaemonService for DaemonService {
         {
             let response = self
                 .keys
-                .register(RegisterHardwareKeyRequest {
-                    instance_id: target.instance_id.clone(),
-                    proxy_url: target.proxy_url.to_string(),
-                    device_pubkey: target.pubkey.clone(),
-                    token: target.token.clone(),
-                    rotation: None,
-                })
+                .register(
+                    RegisterHardwareKeyRequest {
+                        instance_id: target.instance_id.clone(),
+                        proxy_url: target.proxy_url.to_string(),
+                        device_pubkey: target.pubkey.clone(),
+                        token: target.token.clone(),
+                        rotation: None,
+                    },
+                    &self.peer_policy,
+                    peer.as_ref(),
+                )
                 .await?;
             if response.state != RegisterHardwareKeyState::Registered as i32 {
                 warn!(
@@ -983,6 +1070,7 @@ impl DesktopDaemonService for DaemonService {
                 Some(&target.pubkey),
             )?;
         }
+        self.check_instance_owner(&target.instance_id, peer.as_ref(), "StartPostureMonitor")?;
         // Evaluate only what Core configured for this location: the config the service polled
         // from the pinned Edge URL or received with a challenge, never the caller's.
         let mut target = target;
@@ -1108,10 +1196,13 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<RegisterHardwareKeyRequest>,
     ) -> Result<Response<RegisterHardwareKeyResponse>, Status> {
-        self.authorize(&request, "RegisterHardwareKey")?;
+        let peer = self.authorize(&request, "RegisterHardwareKey")?;
         let request = request.into_inner();
         let (instance_id, token) = (request.instance_id.clone(), request.token.clone());
-        let response = self.keys.register(request).await?;
+        let response = self
+            .keys
+            .register(request, &self.peer_policy, peer.as_ref())
+            .await?;
         if response.state == RegisterHardwareKeyState::Registered as i32 {
             // The app registers before every signed start: fetch the location probe configs
             // the service will evaluate (reused for 30 seconds).
@@ -1127,6 +1218,11 @@ impl DesktopDaemonService for DaemonService {
         request: tonic::Request<SignDeviceStartRequest>,
     ) -> Result<Response<SignDeviceStartResponse>, Status> {
         let peer = self.authorize(&request, "SignDeviceStart")?;
+        self.check_instance_owner(
+            &request.get_ref().instance_id,
+            peer.as_ref(),
+            "SignDeviceStart",
+        )?;
         let manifest = Arc::clone(&self.manifest);
         let integrity =
             tokio::task::spawn_blocking(move || peer_integrity(peer.as_ref(), &manifest))
@@ -1459,6 +1555,7 @@ mod tests {
                     device_pubkey: "device-public-key".into(),
                     fingerprint: key.fingerprint.clone(),
                     backing: "software".into(),
+                    owner: None,
                 },
             )
             .unwrap();
@@ -1868,7 +1965,7 @@ mod tests {
 
     #[test]
     fn peer_policy_checks_group_and_running_executable() {
-        use crate::hwkey_service::authorize_peer;
+        use crate::hwkey_service::{authorize_admin, authorize_peer};
         let own_pid = i32::try_from(std::process::id()).unwrap();
         let enforce = PeerPolicy::Enforce {
             group_gid: Some(4242),
@@ -2162,6 +2259,245 @@ mod tests {
             .unwrap();
         assert!(service.posture.list().is_empty());
         service.posture.stop_all();
+    }
+
+    /// Regression and attack: the GUI (an unprivileged member of the XGuard group) must be able
+    /// to save and delete the service locations of the instance it registered, but neither
+    /// another user nor the GUI itself may plant tunnels Core did not configure (a full tunnel
+    /// or its own DNS) as always-on tunnels of the SYSTEM service.
+    #[tokio::test]
+    async fn service_location_writes_are_owner_checked_and_match_the_server() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        use xguard_client_proto::xguard::{
+            client::v1::{ServiceLocation, ServiceLocationMode as DaemonMode},
+            client_types::{
+                DeviceConfig, DeviceConfigResponse, InstanceInfo, ServiceLocationMode as CoreMode,
+            },
+        };
+        const SERVER_KEY: &str = "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=";
+        const DEVICE_KEY: &str = "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=";
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::service_locations::store::Store::new(dir.path().join("sl"));
+        let manager = Arc::new(tokio::sync::Mutex::new(ServiceLocationManager::new(store)));
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().join("keys"))
+            .with_service_locations(Arc::clone(&manager))
+            .with_peer_policy(PeerPolicy::Enforce {
+                group_gid: Some(4242),
+            });
+        let edge = MockServer::start().await;
+        let config = DeviceConfigResponse {
+            instance: Some(InstanceInfo::default()),
+            configs: vec![DeviceConfig {
+                network_id: 7,
+                network_name: "DC".into(),
+                assigned_ip: "10.7.0.2/32".into(),
+                pubkey: SERVER_KEY.into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: "10.7.0.0/24".into(),
+                dns: Some("10.7.0.1".into()),
+                service_location_mode: Some(CoreMode::Alwayson as i32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "device_config": config })),
+            )
+            .mount(&edge)
+            .await;
+        let key = service.hwkey.get_key_sync(INSTANCE).unwrap();
+        let alice = test_peer(1000, 4242, None);
+        let mallory = test_peer(1001, 4242, None);
+        let root = test_peer(0, 0, None);
+        service
+            .keys
+            .registry
+            .record(
+                INSTANCE,
+                crate::hwkey_service::RegisteredInstance {
+                    proxy_url: Url::parse(&edge.uri()).unwrap().to_string(),
+                    device_pubkey: "device-public-key".into(),
+                    fingerprint: key.fingerprint,
+                    backing: "software".into(),
+                    owner: Some(alice.owner.clone()),
+                },
+            )
+            .unwrap();
+
+        let location = ServiceLocation {
+            name: "DC".into(),
+            address: "10.7.0.2/32".into(),
+            pubkey: SERVER_KEY.into(),
+            endpoint: "vpn.example.com:51820".into(),
+            allowed_ips: "10.7.0.0/24".into(),
+            keepalive_interval: 25,
+            dns: "10.7.0.1".into(),
+            mode: DaemonMode::AlwaysOn as i32,
+            core_location_id: 7,
+            posture_check_required: false,
+            mtu: None,
+        };
+        let save = |location: ServiceLocation| SaveServiceLocationsRequest {
+            service_locations: vec![location],
+            instance_id: INSTANCE.into(),
+            private_key: DEVICE_KEY.into(),
+            proxy_url: edge.uri(),
+            device_pubkey: "device-public-key".into(),
+            token: Some("polling-token".into()),
+        };
+        let stored = || manager.try_lock().unwrap().store().load_all().len();
+
+        // The owner saves exactly what Core configured.
+        service
+            .save_service_locations(as_peer(save(location.clone()), &alice))
+            .await
+            .unwrap();
+        assert_eq!(stored(), 1);
+
+        // Another user may neither overwrite nor delete them.
+        let err = service
+            .save_service_locations(as_peer(save(location.clone()), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let delete = || DeleteServiceLocationsRequest {
+            instance_id: INSTANCE.into(),
+        };
+        let err = service
+            .delete_service_locations(as_peer(delete(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(stored(), 1);
+
+        // Nothing Core did not configure: a full tunnel, other DNS, other routes, an unknown
+        // location or another mode.
+        for (field, tampered) in [
+            (
+                "full tunnel",
+                ServiceLocation {
+                    allowed_ips: "0.0.0.0/0, ::/0".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "dns",
+                ServiceLocation {
+                    dns: "203.0.113.53".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "routes",
+                ServiceLocation {
+                    allowed_ips: "10.7.0.0/24, 192.168.0.0/16".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "location",
+                ServiceLocation {
+                    core_location_id: 8,
+                    ..location.clone()
+                },
+            ),
+            (
+                "mode",
+                ServiceLocation {
+                    mode: DaemonMode::PreLogon as i32,
+                    ..location.clone()
+                },
+            ),
+            (
+                "endpoint",
+                ServiceLocation {
+                    endpoint: "evil.example.com:51820".into(),
+                    ..location.clone()
+                },
+            ),
+        ] {
+            let err = service
+                .save_service_locations(as_peer(save(tampered), &alice))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{field}");
+        }
+        // The token is needed to fetch the configuration.
+        let mut tokenless = save(location.clone());
+        tokenless.token = None;
+        let err = service
+            .save_service_locations(as_peer(tokenless, &alice))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Administrators are trusted as before.
+        service
+            .save_service_locations(as_peer(
+                save(ServiceLocation {
+                    allowed_ips: "0.0.0.0/0".into(),
+                    ..location.clone()
+                }),
+                &root,
+            ))
+            .await
+            .unwrap();
+
+        // The owner can always delete (stale always-on tunnels go away).
+        service
+            .delete_service_locations(as_peer(delete(), &alice))
+            .await
+            .unwrap();
+        assert_eq!(stored(), 0);
+    }
+
+    #[test]
+    fn force_all_traffic_policy_allows_default_routes_for_service_locations() {
+        use crate::service_locations::store::{ServerLocation, StoredInstance};
+        use xguard_client_proto::xguard::client::v1::{
+            ServiceLocation, ServiceLocationMode as DaemonMode,
+        };
+        let request = |allowed: &str| SaveServiceLocationsRequest {
+            service_locations: vec![ServiceLocation {
+                name: "DC".into(),
+                address: "10.7.0.2".into(),
+                pubkey: "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: allowed.into(),
+                mode: DaemonMode::PreLogon as i32,
+                core_location_id: 7,
+                ..Default::default()
+            }],
+            instance_id: INSTANCE.into(),
+            private_key: "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=".into(),
+            ..Default::default()
+        };
+        let server = HashMap::from([(
+            7,
+            ServerLocation {
+                address: "10.7.0.2/32".into(),
+                pubkey: "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: "10.7.0.0/24".into(),
+                dns: None,
+                service_location_mode: Some(2),
+            },
+        )]);
+        let full = StoredInstance::from_request(&request("0.0.0.0/0, ::/0")).unwrap();
+        assert!(full.check_against_server(&server, false).is_err());
+        assert!(full.check_against_server(&server, true).is_ok());
+        // Order and spacing do not matter; a different split route does.
+        let split = StoredInstance::from_request(&request(" 10.7.0.0/24 ")).unwrap();
+        assert!(split.check_against_server(&server, false).is_ok());
+        let wider = StoredInstance::from_request(&request("10.0.0.0/8")).unwrap();
+        assert!(wider.check_against_server(&server, true).is_err());
     }
 
     #[tokio::test]

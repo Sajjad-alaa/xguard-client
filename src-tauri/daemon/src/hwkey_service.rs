@@ -52,7 +52,9 @@ use xguard_client_proto::xguard::{
         HardwareKeyRotation, RegisterHardwareKeyRequest, RegisterHardwareKeyResponse,
         RegisterHardwareKeyState, SignDeviceStartRequest, SignDeviceStartResponse,
     },
-    client_types::{DevicePostureFacts, HardwareKeyBacking, PostureProbeConfig},
+    client_types::{
+        ClientTrafficPolicy, DevicePostureFacts, HardwareKeyBacking, PostureProbeConfig,
+    },
 };
 
 /// Instances one service registers at most.
@@ -73,6 +75,18 @@ pub struct RegisteredInstance {
     pub device_pubkey: String,
     pub fingerprint: String,
     pub backing: String,
+    /// The account that registered the instance (see [`Peer::owner`]); it alone (and
+    /// administrators) may change the instance's service locations. `None` for records made
+    /// before owners were recorded; the next unprivileged caller that registers claims it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Whether `peer` may use a registered instance: its owner, an administrator, anyone for an
+/// instance without a recorded owner, or everyone without peer enforcement.
+#[must_use]
+pub fn may_use_instance(policy: &PeerPolicy, peer: Option<&Peer>, owner: Option<&str>) -> bool {
+    owner.is_none() || may_act_on(policy, peer, owner)
 }
 
 /// Probe configs Core delivered for each location (keyed by Core's location id), per
@@ -86,6 +100,18 @@ pub struct ServerProbes {
 struct InstanceProbes {
     polled_at: Option<std::time::Instant>,
     locations: HashMap<i64, PostureProbeConfig>,
+    /// The device's locations as Core configured them (from the last poll).
+    configs: HashMap<i64, crate::service_locations::store::ServerLocation>,
+    /// The instance's traffic policy forces all traffic through the tunnels.
+    force_all_traffic: bool,
+}
+
+/// One poll of an instance's configuration, as the service keeps it.
+#[derive(Default)]
+pub struct PolledInstance {
+    pub probes: HashMap<i64, PostureProbeConfig>,
+    pub configs: HashMap<i64, crate::service_locations::store::ServerLocation>,
+    pub force_all_traffic: bool,
 }
 
 impl ServerProbes {
@@ -128,7 +154,7 @@ impl ServerProbes {
     }
 
     /// Replaces an instance's configs with a fresh poll of its configuration.
-    pub fn replace_instance(&self, instance_id: &str, locations: HashMap<i64, PostureProbeConfig>) {
+    pub fn replace_instance(&self, instance_id: &str, polled: PolledInstance) {
         let mut entries = self.lock();
         if !entries.contains_key(instance_id) && entries.len() >= MAX_INSTANCES {
             return;
@@ -137,9 +163,27 @@ impl ServerProbes {
             instance_id.to_owned(),
             InstanceProbes {
                 polled_at: Some(std::time::Instant::now()),
-                locations,
+                locations: polled.probes,
+                configs: polled.configs,
+                force_all_traffic: polled.force_all_traffic,
             },
         );
+    }
+
+    /// The locations Core configured for the device and whether all traffic is forced, from
+    /// the last poll (`None` before the first one).
+    #[must_use]
+    pub fn server_locations(
+        &self,
+        instance_id: &str,
+    ) -> Option<(
+        HashMap<i64, crate::service_locations::store::ServerLocation>,
+        bool,
+    )> {
+        self.lock()
+            .get(instance_id)
+            .filter(|entry| entry.polled_at.is_some())
+            .map(|entry| (entry.configs.clone(), entry.force_all_traffic))
     }
 
     fn polled_recently(&self, instance_id: &str) -> bool {
@@ -643,17 +687,33 @@ impl HwKeyService {
         let xguard_client_core::config_sync::PollOutcome::Changed(config) = poll.outcome else {
             return Err("Edge answered a full poll with not-modified".into());
         };
-        let mut locations = HashMap::new();
+        let mut polled = PolledInstance {
+            force_all_traffic: config.instance.as_ref().is_some_and(|instance| {
+                instance.client_traffic_policy == Some(ClientTrafficPolicy::ForceAllTraffic as i32)
+            }),
+            ..PolledInstance::default()
+        };
         for location in config.configs.iter().take(MAX_LOCATIONS_PER_INSTANCE) {
             let probes = location.posture_probes.clone().unwrap_or_default();
             let probes = validate_probes(&probes).map_err(|status| status.message().to_owned())?;
-            locations.insert(location.network_id, probes);
+            polled.probes.insert(location.network_id, probes);
+            polled.configs.insert(
+                location.network_id,
+                crate::service_locations::store::ServerLocation {
+                    address: location.assigned_ip.clone(),
+                    pubkey: location.pubkey.clone(),
+                    endpoint: location.endpoint.clone(),
+                    allowed_ips: location.allowed_ips.clone(),
+                    dns: location.dns.clone(),
+                    service_location_mode: location.service_location_mode,
+                },
+            );
         }
         info!(
-            "Fetched the posture configuration of {} location(s) for instance {instance_id}",
-            locations.len()
+            "Fetched the configuration of {} location(s) for instance {instance_id}",
+            polled.configs.len()
         );
-        self.server_probes.replace_instance(instance_id, locations);
+        self.server_probes.replace_instance(instance_id, polled);
         Ok(())
     }
 
@@ -662,6 +722,8 @@ impl HwKeyService {
     pub async fn register(
         &self,
         request: RegisterHardwareKeyRequest,
+        policy: &PeerPolicy,
+        caller: Option<&Peer>,
     ) -> Result<RegisterHardwareKeyResponse, Status> {
         validate_instance(&request.instance_id)?;
         if request.device_pubkey.is_empty() || request.device_pubkey.len() > MAX_PUBKEY_LEN {
@@ -687,13 +749,28 @@ impl HwKeyService {
             .get_key(&request.instance_id)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
-        let pinned = RegisteredInstance {
+        // Administrators register without becoming the owner (they may act on any instance).
+        let caller_owner = caller
+            .filter(|peer| !peer.is_privileged())
+            .map(|peer| peer.owner.clone());
+        let mut pinned = RegisteredInstance {
             proxy_url: proxy_url.to_string(),
             device_pubkey: request.device_pubkey.clone(),
             fingerprint: key.fingerprint.clone(),
             backing: backing_as_str(key.backing).to_owned(),
+            owner: caller_owner.clone(),
         };
         if let Some(existing) = self.registry.get(&request.instance_id) {
+            if !may_use_instance(policy, caller, existing.owner.as_deref()) {
+                warn!(
+                    "Refused registering instance {} for another user",
+                    request.instance_id
+                );
+                return Err(Status::permission_denied(
+                    "the instance is registered by another user",
+                ));
+            }
+            pinned.owner = existing.owner.clone().or(caller_owner);
             if existing.proxy_url != pinned.proxy_url
                 || existing.device_pubkey != pinned.device_pubkey
             {
@@ -706,6 +783,21 @@ impl HwKeyService {
                 ));
             }
             if request.rotation.is_none() && existing == pinned {
+                return Ok(registered(&key.fingerprint, key.backing));
+            }
+            let unowned_pinned = RegisteredInstance {
+                owner: None,
+                ..pinned.clone()
+            };
+            if request.rotation.is_none()
+                && existing.owner.is_none()
+                && pinned.owner.is_some()
+                && unowned_pinned == existing
+            {
+                // A record from before owners were kept: the caller claims it.
+                self.registry
+                    .record(&request.instance_id, pinned)
+                    .map_err(Status::resource_exhausted)?;
                 return Ok(registered(&key.fingerprint, key.backing));
             }
         }

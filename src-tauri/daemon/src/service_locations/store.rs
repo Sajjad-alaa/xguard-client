@@ -256,6 +256,102 @@ impl StoredInstance {
     }
 }
 
+/// What Core configured for one location of the device, as the service polled it from Edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerLocation {
+    pub address: String,
+    pub pubkey: String,
+    pub endpoint: String,
+    pub allowed_ips: String,
+    pub dns: Option<String>,
+    /// `client_types::ServiceLocationMode` (1 disabled, 2 pre-logon, 3 always-on).
+    pub service_location_mode: Option<i32>,
+}
+
+/// Canonical form of an address list: parsed, deduplicated and sorted.
+fn address_set(list: &str) -> Option<Vec<String>> {
+    let mut set: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            IpAddrMask::from_str(entry)
+                .ok()
+                .map(|mask| mask.to_string())
+        })
+        .collect::<Option<_>>()?;
+    set.sort();
+    set.dedup();
+    Some(set)
+}
+
+/// `0.0.0.0/0` and `::/0`, the routes the app sends when the instance forces all traffic.
+fn is_default_route_set(set: &[String]) -> bool {
+    !set.is_empty()
+        && set
+            .iter()
+            .all(|entry| entry == "0.0.0.0/0" || entry == "::/0")
+}
+
+impl StoredInstance {
+    /// Checks service locations sent by an unprivileged caller against the configuration the
+    /// service polled from Edge itself: every location must be one Core configured for this
+    /// device as a service location in the same mode, with the same key, endpoint, address,
+    /// routes and DNS. Routes for all traffic (`0.0.0.0/0`, `::/0`) are accepted only where
+    /// the server configured them, or when the instance's traffic policy forces all traffic.
+    pub fn check_against_server(
+        &self,
+        server: &std::collections::HashMap<i64, ServerLocation>,
+        force_all_traffic: bool,
+    ) -> Result<(), StoreError> {
+        for location in &self.locations {
+            let Some(config) = server.get(&location.network_id) else {
+                return Err(invalid(
+                    "core_location_id",
+                    format!("{} is not a location of this device", location.network_id),
+                ));
+            };
+            let mode = match location.mode {
+                Mode::PreLogon => 2,
+                Mode::AlwaysOn => 3,
+            };
+            if config.service_location_mode != Some(mode) {
+                return Err(invalid(
+                    "mode",
+                    "the server does not configure this location as such a service location",
+                ));
+            }
+            if config.pubkey.trim() != location.pubkey
+                || config.endpoint.trim() != location.endpoint
+            {
+                return Err(invalid("pubkey", "differs from the server's configuration"));
+            }
+            if address_set(&config.address) != address_set(&location.address) {
+                return Err(invalid(
+                    "address",
+                    "differs from the server's configuration",
+                ));
+            }
+            let requested = address_set(&location.allowed_ips)
+                .ok_or_else(|| invalid("allowed_ips", "not addresses"))?;
+            let configured = address_set(&config.allowed_ips).unwrap_or_default();
+            let forced = force_all_traffic && is_default_route_set(&requested);
+            if requested != configured && !forced {
+                return Err(invalid(
+                    "allowed_ips",
+                    "differs from the server's configuration (routes for all traffic need the \
+                     server's force-all-traffic policy)",
+                ));
+            }
+            let configured_dns = validate_dns(config.dns.as_deref().unwrap_or_default())?;
+            if configured_dns != location.dns {
+                return Err(invalid("dns", "differs from the server's configuration"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One directory, readable only by the service account.
 #[derive(Clone, Debug)]
 pub struct Store {

@@ -15,18 +15,18 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::{sync::Notify, time::sleep};
 use xguard_client_core::{
-    ConnectionType,
     config_sync::{
-        Attempt, PollError, SyncError, SyncSchedule, TunnelAction, jitter_unit,
-        network_fingerprint, plan_tunnel_actions, sync_instance,
+        jitter_unit, network_fingerprint, plan_tunnel_actions, sync_instance, Attempt, PollError,
+        SyncError, SyncSchedule, TunnelAction,
     },
     connection::active_connections::ACTIVE_CONNECTIONS,
     database::{
+        models::{instance::Instance, Id},
         DB_POOL,
-        models::{Id, instance::Instance},
     },
     events::EventKey,
     service_locations::sync_service_locations,
+    ConnectionType,
 };
 
 use crate::{
@@ -172,9 +172,7 @@ async fn sync_one(handle: &AppHandle, instance_id: Id) -> Attempt {
     // Cheap when nothing changed (compared with what was last handed over).
     if let Ok(Some(instance)) = Instance::find_by_id(&*DB_POOL, instance_id).await {
         if let Err(err) = sync_service_locations(&DB_POOL, &instance).await {
-            warn!(
-                "Failed to hand service locations of {instance} to the background service: {err}"
-            );
+            crate::events::ServiceLocationsErrorPayload::report(handle, &instance.name, &err);
         }
     }
     Attempt::Succeeded(interval)

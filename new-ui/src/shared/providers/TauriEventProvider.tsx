@@ -23,11 +23,12 @@ import {
   type DeadConnectionDroppedPayload,
   type DeadConnectionReconnectedPayload,
   type LocationInfo,
+  type ServiceLocationsErrorPayload,
   TauriEvent,
   type TunnelsDisabledPayload,
 } from '../rust-api/types';
 import { useAppStore } from '../store/useAppStore';
-import { configChangedMessage } from '../utils/configSync';
+import { configChangedMessage, serviceLocationsErrorMessage } from '../utils/configSync';
 import { resolveMfaStepPlan, shouldStartMfa } from '../utils/mfa';
 import { Snackbar } from './snackbar/snackbar';
 
@@ -252,6 +253,13 @@ export const TauriEventProvider = ({ children }: PropsWithChildren) => {
         void debug(`UI Received event TunnelsDisabled: ${JSON.stringify(event.payload)}`);
         void queryClient.invalidateQueries({ queryKey: ['instances'] });
         void queryClient.invalidateQueries({ queryKey: ['tunnels'] });
+      }),
+
+      listen<ServiceLocationsErrorPayload>(TauriEvent.ServiceLocationsError, (event) => {
+        void debug(
+          `UI Received event ServiceLocationsError: ${JSON.stringify(event.payload)}`,
+        );
+        Snackbar.error(serviceLocationsErrorMessage(event.payload));
       }),
 
       listen(TauriEvent.TunnelsEnabled, () => {

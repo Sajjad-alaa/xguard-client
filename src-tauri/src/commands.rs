@@ -52,7 +52,10 @@ use crate::{
         DB_POOL,
     },
     error::Error,
-    events::{AddInstancePayload, EventKey, TunnelsDisabledPayload, TunnelsEnabledPayload},
+    events::{
+        AddInstancePayload, EventKey, ServiceLocationsErrorPayload, TunnelsDisabledPayload,
+        TunnelsEnabledPayload,
+    },
     fido2_window::{platform_context, WindowLevelGuard},
     into_location,
     log_watcher::{
@@ -602,7 +605,7 @@ pub async fn save_device_config(
         disconnect_all_tunnels(&handle).await?;
     }
 
-    let locations = push_service_locations(&instance).await?;
+    let locations = push_service_locations(&handle, &instance).await?;
 
     handle
         .emit(EventKey::InstanceUpdate.into(), ())
@@ -618,11 +621,14 @@ pub async fn save_device_config(
 
 /// Hands the instance's service locations to the background service (best effort: the
 /// configuration sync retries) and returns all of the instance's locations.
-async fn push_service_locations(instance: &Instance<Id>) -> Result<Vec<Location<Id>>, Error> {
+async fn push_service_locations(
+    handle: &AppHandle,
+    instance: &Instance<Id>,
+) -> Result<Vec<Location<Id>>, Error> {
     let locations = Location::find_by_instance_id(&*DB_POOL, instance.id, true).await?;
     trace!("Created following locations: {locations:#?}");
     if let Err(err) = sync_service_locations(&DB_POOL, instance).await {
-        warn!("Failed to hand service locations of {instance} to the background service: {err}");
+        ServiceLocationsErrorPayload::report(handle, &instance.name, &err);
     }
 
     Ok(locations)
@@ -875,9 +881,7 @@ pub async fn update_instance(
         // from before this refresh.
         forget_revision(instance.id);
         if let Err(err) = sync_service_locations(&DB_POOL, &instance).await {
-            warn!(
-                "Failed to hand service locations of {instance} to the background service: {err}"
-            );
+            ServiceLocationsErrorPayload::report(&app_handle, &instance.name, &err);
         }
 
         // The administrator may have switched bare tunnels off or on since the last refresh.
@@ -1133,9 +1137,8 @@ pub async fn delete_instance(instance_id: Id, handle: AppHandle) -> Result<(), E
     transaction.commit().await?;
     forget_revision(instance.id);
     if let Err(err) = remove_service_locations(&instance.uuid).await {
-        warn!(
-            "Failed to remove service locations of {instance} from the background service: {err}"
-        );
+        // Its always-on tunnels may stay up: tell the user instead of only logging.
+        ServiceLocationsErrorPayload::report(&handle, &instance.name, &err);
     }
 
     if was_disabled && !Instance::tunnels_disabled(&*DB_POOL).await? {
@@ -1208,9 +1211,8 @@ pub async fn delete_instance(instance_id: Id, handle: AppHandle) -> Result<(), E
     transaction.commit().await?;
     forget_revision(instance.id);
     if let Err(err) = remove_service_locations(&instance.uuid).await {
-        warn!(
-            "Failed to remove service locations of {instance} from the background service: {err}"
-        );
+        // Its always-on tunnels may stay up: tell the user instead of only logging.
+        ServiceLocationsErrorPayload::report(&handle, &instance.name, &err);
     }
 
     if was_disabled && !Instance::tunnels_disabled(&*DB_POOL).await? {
