@@ -19,9 +19,11 @@ import {
   enrollmentAddInstance,
   enrollmentCreateDevice,
 } from '../../../shared/rust-api/enrollment';
+import type { AddInstanceResult } from '../../../shared/rust-api/types';
 import { ThemeSpacing } from '../../../shared/types';
 import { isPresent } from '../../../shared/utils/isPresent';
 import { useEnrollmentStore } from '../EnrollmentPage/hooks/useEnrollmentStore';
+import { fido2HostToConfirm } from './utils/fido2Host';
 import { getAddInstanceFailure } from './utils/getAddInstanceFailure';
 
 const formSchema = z.object({
@@ -39,6 +41,14 @@ export const AddInstancePage = () => {
 
   const hasInitialValues = isPresent(searchValues.token) && isPresent(searchValues.url);
   const [confirmed, setConfirmed] = useState(false);
+  // Enrollment started, waiting for the user to decide about the instance's security key host.
+  const [pendingRp, setPendingRp] = useState<{
+    result: AddInstanceResult;
+    host: string;
+    url: string;
+    token: string;
+  } | null>(null);
+  const [rpConfirmed, setRpConfirmed] = useState(false);
 
   const targetOrigin = useMemo(() => {
     if (!searchValues.url) return '';
@@ -72,7 +82,24 @@ export const AddInstancePage = () => {
       if (hasInitialValues && !confirmed) {
         return;
       }
-      const result = await enrollmentAddInstance(value);
+      let result: AddInstanceResult;
+      let confirmedRpHost: string | undefined;
+      if (pendingRp && pendingRp.url === value.url && pendingRp.token === value.token) {
+        result = pendingRp.result;
+        confirmedRpHost = rpConfirmed ? pendingRp.host : undefined;
+      } else {
+        result = await enrollmentAddInstance(value);
+        const rpHost =
+          !(result.error ?? result.errorKind) && result.session_id && result.startResponse
+            ? fido2HostToConfirm(value.url, result.startResponse.instance.url)
+            : null;
+        if (rpHost) {
+          // Security keys are bound to the exact host; let the user decide about Core's host.
+          setPendingRp({ result, host: rpHost, url: value.url, token: value.token });
+          setRpConfirmed(false);
+          return;
+        }
+      }
       if (result.error ?? result.errorKind) {
         void error(
           `Failed to add instance (${result.errorKind ?? 'unknown'}): ${result.error ?? ''}`,
@@ -90,7 +117,11 @@ export const AddInstancePage = () => {
 
       const { session_id, startResponse } = result;
       if (session_id) {
-        const created = await enrollmentCreateDevice(session_id, value.name.trim());
+        const created = await enrollmentCreateDevice(
+          session_id,
+          value.name.trim(),
+          confirmedRpHost,
+        );
         if (created.error) {
           void error(`Failed to create device: ${created.error}`);
           Snackbar.error('Failed to create device, contact administrator.');
@@ -148,6 +179,20 @@ export const AddInstancePage = () => {
               />
             </Fragment>
           )}
+          {pendingRp && (
+            <Fragment>
+              <SizedBox height={ThemeSpacing.Xl} />
+              <InfoBanner
+                message={`This server signs you in with security keys on ${pendingRp.host}, not on the server address you entered. Allow security keys for ${pendingRp.host} only if you trust it; otherwise security keys will not be used for this instance.`}
+              />
+              <SizedBox height={ThemeSpacing.Md} />
+              <Checkbox
+                active={rpConfirmed}
+                text={`Allow security keys for ${pendingRp.host}`}
+                onClick={() => setRpConfirmed((prev) => !prev)}
+              />
+            </Fragment>
+          )}
           <Controls>
             <Button
               text="Back"
@@ -160,7 +205,7 @@ export const AddInstancePage = () => {
               <form.Subscribe selector={(s) => s.isSubmitting}>
                 {(isSubmitting) => (
                   <Button
-                    text="Add Instance"
+                    text={pendingRp ? 'Continue' : 'Add Instance'}
                     disabled={hasInitialValues && !confirmed}
                     loading={isSubmitting}
                     variant={ButtonVariant.Primary}

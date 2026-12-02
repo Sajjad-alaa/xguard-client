@@ -1189,3 +1189,70 @@ mod tests {
         .unwrap());
     }
 }
+
+/// The security-key relying party host the user confirmed at enrollment (see
+/// [`crate::proxy::fido2_rp_host`]).
+pub mod fido2_rp_host {
+    use sqlx::{query, query_scalar, SqliteExecutor};
+
+    use super::Id;
+
+    /// The confirmed host of an instance, if any.
+    pub async fn load<'e, E: SqliteExecutor<'e>>(
+        executor: E,
+        instance_id: Id,
+    ) -> Result<Option<String>, sqlx::Error> {
+        query_scalar("SELECT host FROM instance_fido2_rp_host WHERE instance_id = $1")
+            .bind(instance_id)
+            .fetch_optional(executor)
+            .await
+    }
+
+    /// Records the host the user confirmed for an instance.
+    pub async fn save<'e, E: SqliteExecutor<'e>>(
+        executor: E,
+        instance_id: Id,
+        host: &str,
+    ) -> Result<(), sqlx::Error> {
+        query(
+            "INSERT INTO instance_fido2_rp_host (instance_id, host) VALUES ($1, $2) \
+             ON CONFLICT (instance_id) DO UPDATE SET host = excluded.host",
+        )
+        .bind(instance_id)
+        .bind(crate::proxy::normalize_confirmed_host(host))
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use sqlx::SqlitePool;
+
+        use crate::database::models::instance::Instance;
+
+        #[sqlx::test(migrations = "../migrations")]
+        async fn confirmed_host_round_trips_and_follows_the_instance(pool: SqlitePool) {
+            let instance = Instance::from(crate::proto::client_types::InstanceInfo {
+                id: "3c9a4b8e-8b8e-4d4e-9a3f-1c2d3e4f5a6b".into(),
+                name: "office".into(),
+                url: "https://core.corp.example".into(),
+                proxy_url: "https://vpn.corp.example".into(),
+                ..Default::default()
+            })
+            .save(&pool)
+            .await
+            .unwrap();
+            assert_eq!(super::load(&pool, instance.id).await.unwrap(), None);
+            super::save(&pool, instance.id, "Core.Corp.Example.")
+                .await
+                .unwrap();
+            assert_eq!(
+                super::load(&pool, instance.id).await.unwrap().as_deref(),
+                Some("core.corp.example")
+            );
+            instance.delete(&pool).await.unwrap();
+            assert_eq!(super::load(&pool, instance.id).await.unwrap(), None);
+        }
+    }
+}

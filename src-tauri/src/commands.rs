@@ -508,6 +508,7 @@ pub struct SaveDeviceConfigResponse {
 pub async fn save_device_config(
     private_key: String,
     response: DeviceConfigResponse,
+    confirmed_rp_host: Option<String>,
     handle: AppHandle,
 ) -> Result<SaveDeviceConfigResponse, Error> {
     let instance_info = response.instance.ok_or_else(|| {
@@ -561,6 +562,21 @@ pub async fn save_device_config(
 
     debug!("Saving instance {}", instance.name);
     let instance = instance.save(&mut *transaction).await?;
+    // The user confirmed on the enrollment screen that security keys may be used for the
+    // instance host (it differs from the Edge host they entered); keep only that exact host.
+    if let Some(host) = confirmed_rp_host.as_deref().filter(|host| {
+        xguard_client_core::proxy::fido2_host_to_confirm(&parsed_instance, &parsed_proxy)
+            .is_some_and(|expected| {
+                expected == xguard_client_core::proxy::normalize_confirmed_host(host)
+            })
+    }) {
+        xguard_client_core::database::models::instance::fido2_rp_host::save(
+            &mut *transaction,
+            instance.id,
+            host,
+        )
+        .await?;
+    }
     debug!("Saved instance {}", instance.name);
 
     let device = response.device.ok_or_else(|| {
@@ -2679,15 +2695,25 @@ async fn run_fido2_mfa(
     result
 }
 
-/// The instance URL a security key is bound to: its domain is the relying party, its origin
-/// goes into the signed client data, and it must match the enrolled proxy's registrable domain.
-fn fido2_instance_url(instance: &Instance<Id>) -> Result<Url, String> {
+/// The instance URL a security key is bound to: its host is the relying party and its origin
+/// goes into the signed client data. The host must be exactly the Edge host the user enrolled
+/// with, or the instance host the user confirmed at enrollment
+/// ([`xguard_client_core::proxy::fido2_rp_host`]).
+async fn fido2_instance_url(instance: &Instance<Id>) -> Result<Url, String> {
     let instance_url =
         Url::parse(&instance.url).map_err(|err| format!("Invalid instance URL: {err}"))?;
     let proxy_url =
         Url::parse(&instance.proxy_url).map_err(|err| format!("Invalid Edge URL: {err}"))?;
-    crate::security_key::protocol::RelyingParty::for_instance_with_proxy(&instance_url, &proxy_url)
-        .map_err(|err| err.to_string())?;
+    let confirmed =
+        xguard_client_core::database::models::instance::fido2_rp_host::load(&*DB_POOL, instance.id)
+            .await
+            .map_err(|err| format!("Failed to read the confirmed security key host: {err}"))?;
+    crate::security_key::protocol::RelyingParty::for_instance_with_proxy(
+        &instance_url,
+        &proxy_url,
+        confirmed.as_deref(),
+    )
+    .map_err(|err| err.to_string())?;
     Ok(instance_url)
 }
 
@@ -2729,7 +2755,7 @@ pub async fn mfa_fido2_pin(
             Url::parse(&instance.proxy_url).map_err(|err| format!("Invalid Edge URL: {err}"))?
         }
     };
-    let instance_url = fido2_instance_url(&instance)?;
+    let instance_url = fido2_instance_url(&instance).await?;
     let contract = route
         .as_ref()
         .map_or(instance.mfa_contract, |route| route.contract);
@@ -2956,7 +2982,9 @@ pub async fn mfa_config_authorize_fido2(
         .await
         .map_err(|err| mfa_config_other(err.to_string()))?
         .ok_or_else(|| mfa_config_other("Instance not found"))?;
-    let instance_url = fido2_instance_url(&instance).map_err(mfa_config_other)?;
+    let instance_url = fido2_instance_url(&instance)
+        .await
+        .map_err(mfa_config_other)?;
 
     let challenge = mfa_config::mfa_config_fido2_challenge(
         session.proxy_url.clone(),
@@ -3156,7 +3184,9 @@ pub async fn mfa_config_setup_fido2(
         .await
         .map_err(|err| mfa_config_other(err.to_string()))?
         .ok_or_else(|| mfa_config_other("Instance not found"))?;
-    let instance_url = fido2_instance_url(&instance).map_err(mfa_config_other)?;
+    let instance_url = fido2_instance_url(&instance)
+        .await
+        .map_err(mfa_config_other)?;
 
     let started = mfa_config::mfa_config_setup_start(
         session.proxy_url.clone(),
