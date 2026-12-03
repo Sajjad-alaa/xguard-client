@@ -715,7 +715,8 @@ async fn cached_collect_separates_custom_checks_and_monitor_applies_challenge_pr
     let seen_probes = Arc::new(ProbeRecordingFacts(StdMutex::new(Vec::new())));
     let (tx, _rx) = watch::channel(PostureMonitorStatus::default());
     // The service keeps every probe config Core sends as the location's only probe set.
-    let delivered: Arc<StdMutex<Vec<(String, i64, Vec<String>)>>> = Arc::default();
+    type Delivered = Vec<(String, i64, Vec<String>)>;
+    let delivered: Arc<StdMutex<Delivered>> = Arc::default();
     let sink_record = Arc::clone(&delivered);
     let sink: super::ProbeSink = Arc::new(move |instance, location, probes| {
         sink_record.lock().unwrap().push((

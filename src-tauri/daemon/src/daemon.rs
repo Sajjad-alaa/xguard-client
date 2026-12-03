@@ -2206,7 +2206,6 @@ mod tests {
                     CreateInterfaceRequest {
                         config: Some(wg_config(allowed)),
                         dns,
-                        ..Default::default()
                     },
                     &mallory,
                 ))
