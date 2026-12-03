@@ -34,6 +34,7 @@ pub mod posture;
 pub mod provisioning;
 pub mod proxy;
 pub mod service_locations;
+pub mod tunnel_secrets;
 #[cfg(test)]
 mod test_helpers;
 pub mod updates;
