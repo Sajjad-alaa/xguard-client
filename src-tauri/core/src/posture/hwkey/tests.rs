@@ -963,3 +963,17 @@ fn p1363_p256_to_der_encodes_and_validates_len() {
         Err(HwKeyError::Crypto(_))
     ));
 }
+
+/// Attack: a caller registers instance after instance until the TPM's key storage is full.
+#[test]
+fn windows_tpm_keys_are_capped() {
+    let ours: Vec<String> = (0..super::MAX_TPM_KEYS)
+        .map(|i| format!("{}{i:032x}", super::TPM_KEY_NAME_PREFIX))
+        .collect();
+    assert!(!super::may_create_tpm_key(&ours));
+    assert!(super::may_create_tpm_key(&ours[1..]));
+    // Other applications' keys do not count against XGuard's limit.
+    let mut mixed: Vec<String> = ours[1..].to_vec();
+    mixed.extend((0..100).map(|i| format!("Other-App-{i}")));
+    assert!(super::may_create_tpm_key(&mixed));
+}

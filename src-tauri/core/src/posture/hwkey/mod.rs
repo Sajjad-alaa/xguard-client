@@ -22,6 +22,24 @@ pub mod store;
 #[cfg(windows)]
 pub mod windows_tpm;
 
+/// Prefix of every Windows TPM (PCP) key XGuard creates.
+pub const TPM_KEY_NAME_PREFIX: &str = "XGuard-HwKey-";
+
+/// TPM keys XGuard creates at most (one per instance), as in the other stores, so a caller
+/// cannot fill the TPM's key storage.
+pub const MAX_TPM_KEYS: usize = 64;
+
+/// Whether one more Windows TPM key may be created, given the names of the machine's PCP keys
+/// (only XGuard's own keys count).
+#[must_use]
+pub fn may_create_tpm_key<S: AsRef<str>>(existing: &[S]) -> bool {
+    existing
+        .iter()
+        .filter(|name| name.as_ref().starts_with(TPM_KEY_NAME_PREFIX))
+        .count()
+        < MAX_TPM_KEYS
+}
+
 #[cfg(test)]
 mod tests;
 
