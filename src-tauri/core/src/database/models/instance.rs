@@ -339,14 +339,27 @@ impl Instance<Id> {
         Ok(!flags.is_empty() && flags.iter().any(|v| *v))
     }
 
-    /// Hard-refuse guard for tunnel operations: returns `Error::TunnelsDisabled`
-    /// when any enrolled instance disables tunnels, `Ok(())` otherwise.
+    /// The instances whose own `disable_tunnels` policy blocks bare WireGuard tunnels, by
+    /// name. Each instance's flag is its own: removing that instance lifts only its policy,
+    /// and the user is told which instance enforces it.
+    pub async fn tunnel_blocking_instances<'e, E>(executor: E) -> Result<Vec<String>, sqlx::Error>
+    where
+        E: SqliteExecutor<'e>,
+    {
+        sqlx::query_scalar("SELECT name FROM instance WHERE disable_tunnels ORDER BY name, id")
+            .fetch_all(executor)
+            .await
+    }
+
+    /// Hard-refuse guard for tunnel operations: returns `Error::TunnelsDisabledBy` naming the
+    /// instances whose policy disables tunnels, `Ok(())` otherwise.
     pub async fn ensure_tunnels_enabled<'e, E>(executor: E) -> Result<(), crate::error::Error>
     where
         E: SqliteExecutor<'e>,
     {
-        if Self::tunnels_disabled(executor).await? {
-            return Err(crate::error::Error::TunnelsDisabled);
+        let blocking = Self::tunnel_blocking_instances(executor).await?;
+        if !blocking.is_empty() {
+            return Err(crate::error::Error::TunnelsDisabledBy(blocking.join(", ")));
         }
         Ok(())
     }
@@ -805,6 +818,28 @@ mod tests {
             .await
             .unwrap();
         assert!(!Instance::tunnels_disabled(&pool).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_tunnel_blocking_instances_are_named(pool: SqlitePool) {
+        let mut blocking = new_instance_with_tunnels_disabled(true);
+        blocking.name = "Contractor".into();
+        blocking.uuid = "11111111-1111-1111-1111-111111111111".into();
+        let blocking = blocking.save(&pool).await.unwrap();
+        let mut other = new_instance_with_tunnels_disabled(false);
+        other.name = "Home".into();
+        other.uuid = "22222222-2222-2222-2222-222222222222".into();
+        other.proxy_url = "https://home.example.com".into();
+        other.save(&pool).await.unwrap();
+        assert_eq!(
+            Instance::tunnel_blocking_instances(&pool).await.unwrap(),
+            ["Contractor"]
+        );
+        let err = Instance::ensure_tunnels_enabled(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("Contractor"), "{err}");
+        // Only that instance's policy: removing it lifts the block.
+        blocking.delete(&pool).await.unwrap();
+        assert!(Instance::ensure_tunnels_enabled(&pool).await.is_ok());
     }
 
     #[sqlx::test(migrations = "../migrations")]
