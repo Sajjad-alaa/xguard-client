@@ -13,13 +13,24 @@ use tonic::transport::Uri;
 use tower::service_fn;
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{LocalFree, ERROR_PIPE_BUSY, HANDLE},
+    Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
         Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
-        CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+        CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    },
+    System::{
+        Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
+        Threading::{
+            OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
+
+#[cfg(windows)]
+use super::pipe_server::{verify_pipe_server, PipeServerIdentity};
 use xguard_client_proto::xguard::client::v1::desktop_daemon_service_client::DesktopDaemonServiceClient;
 
 #[cfg(unix)]
@@ -75,22 +86,7 @@ fn verify_pipe_owner(handle: HANDLE) -> std::io::Result<()> {
         ));
     }
 
-    let is_well_known = |kind: i32| -> bool {
-        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-        let mut len = u32::try_from(sid.len()).unwrap_or(68);
-        if unsafe {
-            CreateWellKnownSid(
-                kind,
-                std::ptr::null_mut(),
-                sid.as_mut_ptr().cast(),
-                &mut len,
-            )
-        } == 0
-        {
-            return false;
-        }
-        unsafe { EqualSid(owner_sid, sid.as_mut_ptr().cast()) != 0 }
-    };
+    let is_well_known = |kind: i32| sid_is_well_known(owner_sid, kind);
 
     if is_well_known(WinLocalSystemSid) || is_well_known(WinBuiltinAdministratorsSid) {
         Ok(())
@@ -100,6 +96,124 @@ fn verify_pipe_owner(handle: HANDLE) -> std::io::Result<()> {
             "named pipe is not owned by SYSTEM or Administrators",
         ))
     }
+}
+
+#[cfg(windows)]
+struct OwnedHandle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Reads the pipe server's process id, session, token user and image path.
+#[cfg(windows)]
+fn query_pipe_server(pipe: HANDLE) -> std::io::Result<PipeServerIdentity> {
+    let denied = |msg: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg);
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) } == 0 {
+        return Err(denied("failed to query the named pipe server process"));
+    }
+    let mut session_id = u32::MAX;
+    if unsafe { GetNamedPipeServerSessionId(pipe, &mut session_id) } == 0 {
+        return Err(denied("failed to query the named pipe server session"));
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return Err(denied("failed to open the named pipe server process"));
+    }
+    let process = OwnedHandle(process);
+
+    let mut image = vec![0u16; 1024];
+    let mut len = u32::try_from(image.len()).unwrap_or(1024);
+    if unsafe {
+        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, image.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return Err(denied("failed to query the named pipe server image"));
+    }
+    image.truncate(len as usize);
+    let image_path = String::from_utf16_lossy(&image);
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(denied("failed to open the named pipe server token"));
+    }
+    let token = OwnedHandle(token);
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 4096 {
+        return Err(denied("failed to query the named pipe server token"));
+    }
+    // u64 storage keeps TOKEN_USER (pointer-aligned) correctly aligned.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(denied("failed to query the named pipe server token"));
+    }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let token_is_local_system = sid_is_well_known(user.User.Sid, WinLocalSystemSid);
+    Ok(PipeServerIdentity {
+        pid,
+        session_id,
+        token_is_local_system,
+        image_path,
+    })
+}
+
+#[cfg(windows)]
+fn sid_is_well_known(sid_to_check: PSID, kind: i32) -> bool {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut len = u32::try_from(sid.len()).unwrap_or(68);
+    if unsafe {
+        CreateWellKnownSid(
+            kind,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut len,
+        )
+    } == 0
+    {
+        return false;
+    }
+    unsafe { EqualSid(sid_to_check, sid.as_mut_ptr().cast()) != 0 }
+}
+
+/// The installed service binary: `xguard-service.exe` next to the app.
+#[cfg(windows)]
+fn expected_service_image() -> std::io::Result<String> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "app has no install folder")
+    })?;
+    Ok(dir
+        .join("xguard-service.exe")
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// The pipe must be owned by SYSTEM or Administrators and served by the installed service
+/// running as LocalSystem in session 0.
+#[cfg(windows)]
+fn verify_pipe_server_process(pipe: HANDLE) -> std::io::Result<()> {
+    verify_pipe_owner(pipe)?;
+    let identity = query_pipe_server(pipe)?;
+    verify_pipe_server(&identity, &expected_service_image()?)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string()))
 }
 
 fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
@@ -142,7 +256,7 @@ fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
                     }
                 }
             };
-            verify_pipe_owner(client.as_raw_handle() as HANDLE).map_err(|err| {
+            verify_pipe_server_process(client.as_raw_handle() as HANDLE).map_err(|err| {
                 error!("Refused connection to untrusted daemon named pipe: {err}");
                 err
             })?;

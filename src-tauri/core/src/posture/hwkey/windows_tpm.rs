@@ -19,15 +19,20 @@ use std::path::PathBuf;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, NTE_BAD_KEYSET, NTE_NOT_FOUND},
+    Foundation::{LocalFree, ERROR_SUCCESS, NTE_BAD_KEYSET, NTE_NOT_FOUND, NTE_NO_MORE_ITEMS},
     Security::Cryptography::{
-        BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER,
-        NCryptCreatePersistedKey, NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject,
-        NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
-        NCryptSignHash, NCRYPT_ALLOW_SIGNING_FLAG, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE,
-        NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_ECC_EKCERT_PROPERTY,
-        NCRYPT_PCP_EKCERT_PROPERTY, NCRYPT_PCP_INTERMEDIATE_CA_EKCERT_PROPERTY,
-        NCRYPT_PCP_RSA_EKCERT_PROPERTY, NCRYPT_PROV_HANDLE, NCRYPT_SILENT_FLAG,
+        NCryptCreatePersistedKey, NCryptEnumKeys, NCryptExportKey, NCryptFinalizeKey,
+        NCryptFreeBuffer, NCryptFreeObject, NCryptGetProperty, NCryptKeyName, NCryptOpenKey,
+        NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash, BCRYPT_ECCPUBLIC_BLOB,
+        BCRYPT_ECDSA_P256_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_ALLOW_SIGNING_FLAG,
+        NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_MACHINE_KEY_FLAG,
+        NCRYPT_PCP_ECC_EKCERT_PROPERTY, NCRYPT_PCP_EKCERT_PROPERTY,
+        NCRYPT_PCP_INTERMEDIATE_CA_EKCERT_PROPERTY, NCRYPT_PCP_RSA_EKCERT_PROPERTY,
+        NCRYPT_PROV_HANDLE, NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
+    },
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        GetSecurityDescriptorLength, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     },
 };
 use xguard_client_proto::xguard::client_types::HardwareKeyBacking;
@@ -53,9 +58,95 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+use super::{
+    may_create_tpm_key as may_create_key, MAX_TPM_KEYS, TPM_KEY_NAME_PREFIX as KEY_NAME_PREFIX,
+};
+
+/// DACL of every XGuard TPM key: LocalSystem only (the service). Without it the PCP provider's
+/// default lets local users open the machine key and sign with it directly.
+const KEY_SDDL: &str = "D:P(A;;GA;;;SY)";
+
 fn key_name_for(instance_id: &str) -> String {
     let digest = hex::encode(Sha256::digest(instance_id.as_bytes()));
-    format!("XGuard-HwKey-{}", &digest[..32])
+    format!("{KEY_NAME_PREFIX}{}", &digest[..32])
+}
+
+/// Names of the machine-scoped keys in the PCP provider.
+fn machine_key_names(prov: NCRYPT_PROV_HANDLE) -> Result<Vec<String>, i32> {
+    let mut names = Vec::new();
+    let mut state: *mut std::ffi::c_void = std::ptr::null_mut();
+    loop {
+        let mut item: *mut NCryptKeyName = std::ptr::null_mut();
+        let status = unsafe {
+            NCryptEnumKeys(
+                prov,
+                std::ptr::null(),
+                &mut item,
+                &mut state,
+                NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG,
+            )
+        };
+        if status == NTE_NO_MORE_ITEMS {
+            break;
+        }
+        if status != ERROR_SUCCESS as i32 || item.is_null() {
+            if !state.is_null() {
+                unsafe { NCryptFreeBuffer(state) };
+            }
+            return Err(status);
+        }
+        let name_ptr = unsafe { (*item).pszName };
+        if !name_ptr.is_null() {
+            let len = (0..256)
+                .take_while(|&i| unsafe { *name_ptr.add(i) } != 0)
+                .count();
+            names.push(String::from_utf16_lossy(unsafe {
+                std::slice::from_raw_parts(name_ptr, len)
+            }));
+        }
+        unsafe { NCryptFreeBuffer(item.cast()) };
+        if names.len() > 4096 {
+            break;
+        }
+    }
+    if !state.is_null() {
+        unsafe { NCryptFreeBuffer(state) };
+    }
+    Ok(names)
+}
+
+/// Restricts `key` to LocalSystem (`KEY_SDDL`).
+fn restrict_to_system(key: NCRYPT_KEY_HANDLE) -> Result<(), i32> {
+    let sddl = wide_null(KEY_SDDL);
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        return Err(-1);
+    }
+    let len = unsafe { GetSecurityDescriptorLength(descriptor) };
+    let status = unsafe {
+        NCryptSetProperty(
+            key,
+            NCRYPT_SECURITY_DESCR_PROPERTY,
+            descriptor.cast::<u8>(),
+            len,
+            DACL_SECURITY_INFORMATION,
+        )
+    };
+    unsafe { LocalFree(descriptor) };
+    if status == ERROR_SUCCESS as i32 {
+        Ok(())
+    } else {
+        Err(status)
+    }
 }
 
 fn open_pcp_provider() -> Result<NCryptHandle, i32> {
@@ -67,16 +158,30 @@ fn open_pcp_provider() -> Result<NCryptHandle, i32> {
     Ok(NCryptHandle(handle))
 }
 
-fn open_or_create_tpm_key(prov: NCRYPT_PROV_HANDLE, instance_id: &str) -> Result<NCryptHandle, i32> {
+fn open_or_create_tpm_key(
+    prov: NCRYPT_PROV_HANDLE,
+    instance_id: &str,
+) -> Result<NCryptHandle, i32> {
     let name = wide_null(&key_name_for(instance_id));
     let mut key: NCRYPT_KEY_HANDLE = 0;
     let open_flags = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG;
     let status = unsafe { NCryptOpenKey(prov, &mut key, name.as_ptr(), 0, open_flags) };
     if status == ERROR_SUCCESS as i32 && key != 0 {
+        // Keys created by older versions had the provider's default DACL.
+        if let Err(status) = restrict_to_system(key) {
+            log::warn!(
+                "Could not restrict the TPM key to SYSTEM (0x{:08x})",
+                status as u32
+            );
+        }
         return Ok(NCryptHandle(key));
     }
     if status != NTE_BAD_KEYSET && status != NTE_NOT_FOUND {
         return Err(status);
+    }
+    if !may_create_key(&machine_key_names(prov)?) {
+        log::warn!("Refusing to create more than {MAX_TPM_KEYS} XGuard TPM keys");
+        return Err(NTE_NO_MORE_ITEMS);
     }
 
     let status = unsafe {
@@ -106,6 +211,8 @@ fn open_or_create_tpm_key(prov: NCRYPT_PROV_HANDLE, instance_id: &str) -> Result
     if status != ERROR_SUCCESS as i32 {
         return Err(status);
     }
+    // Before finalizing: the key never exists with the default (user-accessible) DACL.
+    restrict_to_system(guard.0)?;
     let status = unsafe { NCryptFinalizeKey(guard.0, NCRYPT_SILENT_FLAG) };
     if status != ERROR_SUCCESS as i32 {
         return Err(status);
@@ -165,8 +272,7 @@ fn read_ncrypt_property(handle: NCRYPT_HANDLE, prop: *const u16) -> Option<Vec<u
     }
     let mut buf = vec![0u8; len as usize];
     let mut written: u32 = 0;
-    let status =
-        unsafe { NCryptGetProperty(handle, prop, buf.as_mut_ptr(), len, &mut written, 0) };
+    let status = unsafe { NCryptGetProperty(handle, prop, buf.as_mut_ptr(), len, &mut written, 0) };
     if status != ERROR_SUCCESS as i32 || written == 0 {
         return None;
     }
@@ -316,10 +422,12 @@ impl WindowsKeyStore {
         if open_or_create_tpm_key(prov.0, instance_id).is_err() {
             return Ok(None);
         }
-        Ok(read_ek_cert_chain(prov.0).map(|chain| HwKeyAttestationData {
-            format: "tpm_ek_cert".to_owned(),
-            certificate_chain_b64: chain,
-            attestation_object_b64: None,
-        }))
+        Ok(
+            read_ek_cert_chain(prov.0).map(|chain| HwKeyAttestationData {
+                format: "tpm_ek_cert".to_owned(),
+                certificate_chain_b64: chain,
+                attestation_object_b64: None,
+            }),
+        )
     }
 }

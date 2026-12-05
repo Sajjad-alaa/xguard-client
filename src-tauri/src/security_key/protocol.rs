@@ -80,16 +80,21 @@ impl RelyingParty {
         })
     }
 
-    /// Ensures the instance URL shares the same registrable domain as the enrolled proxy URL so
-    /// an untrusted server cannot redirect FIDO2 ceremonies to a third-party site.
+    /// Binds the relying party to exactly the Edge host the user enrolled with, or the
+    /// instance host the user confirmed at enrollment, so an untrusted server cannot redirect
+    /// FIDO2 ceremonies to another site (not even another host of the same domain).
     pub fn for_instance_with_proxy(
         instance_url: &Url,
         proxy_url: &Url,
+        confirmed_host: Option<&str>,
     ) -> Result<Self, Fido2Error> {
         let rp = Self::for_instance(instance_url)?;
-        if !xguard_client_core::proxy::same_registrable_domain(instance_url, proxy_url) {
+        let host =
+            xguard_client_core::proxy::fido2_rp_host(instance_url, proxy_url, confirmed_host)
+                .map_err(|reason| Fido2Error::MalformedChallenge(reason.into()))?;
+        if !rp.id.eq_ignore_ascii_case(&host) {
             return Err(Fido2Error::MalformedChallenge(
-                "instance URL does not match the enrolled server's domain".into(),
+                "the relying party differs from the enrolled server".into(),
             ));
         }
         Ok(rp)
@@ -391,9 +396,9 @@ pub fn validate_windows_auth_data(
             "Windows WebAuthn registration returned no attested credential".into(),
         ));
     }
-    if used_transport.is_some_and(|t| {
-        t != 0 && (t & TRANSPORT_INTERNAL) != 0 && (t & !TRANSPORT_INTERNAL) == 0
-    }) {
+    if used_transport
+        .is_some_and(|t| t != 0 && (t & TRANSPORT_INTERNAL) != 0 && (t & !TRANSPORT_INTERNAL) == 0)
+    {
         return Err(Fido2Error::NotASecurityKey);
     }
     Ok(())
@@ -446,14 +451,34 @@ mod tests {
         assert!(RelyingParty::for_instance(&Url::parse("https://10.0.0.1/").unwrap()).is_err());
         assert!(RelyingParty::for_instance(&Url::parse("ftp://example.com/").unwrap()).is_err());
 
+        // Another host of the same domain is not enough any more: only the enrolled Edge host
+        // or the host the user confirmed at enrollment.
         assert!(RelyingParty::for_instance_with_proxy(
             &Url::parse("https://core.corp.example/").unwrap(),
-            &Url::parse("https://edge.corp.example/").unwrap()
+            &Url::parse("https://edge.corp.example/").unwrap(),
+            None
+        )
+        .is_err());
+        assert_eq!(
+            RelyingParty::for_instance_with_proxy(
+                &Url::parse("https://core.corp.example/").unwrap(),
+                &Url::parse("https://edge.corp.example/").unwrap(),
+                Some("core.corp.example")
+            )
+            .unwrap()
+            .id,
+            "core.corp.example"
+        );
+        assert!(RelyingParty::for_instance_with_proxy(
+            &Url::parse("https://edge.corp.example/").unwrap(),
+            &Url::parse("https://edge.corp.example/").unwrap(),
+            None
         )
         .is_ok());
         assert!(RelyingParty::for_instance_with_proxy(
             &Url::parse("https://idp.victim.com/").unwrap(),
-            &Url::parse("https://edge.corp.example/").unwrap()
+            &Url::parse("https://edge.corp.example/").unwrap(),
+            Some("core.corp.example")
         )
         .is_err());
     }

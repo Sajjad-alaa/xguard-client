@@ -52,7 +52,10 @@ use crate::{
         DB_POOL,
     },
     error::Error,
-    events::{AddInstancePayload, EventKey, TunnelsDisabledPayload, TunnelsEnabledPayload},
+    events::{
+        AddInstancePayload, EventKey, ServiceLocationsErrorPayload, TunnelsDisabledPayload,
+        TunnelsEnabledPayload,
+    },
     fido2_window::{platform_context, WindowLevelGuard},
     into_location,
     log_watcher::{
@@ -505,6 +508,7 @@ pub struct SaveDeviceConfigResponse {
 pub async fn save_device_config(
     private_key: String,
     response: DeviceConfigResponse,
+    confirmed_rp_host: Option<String>,
     handle: AppHandle,
 ) -> Result<SaveDeviceConfigResponse, Error> {
     let instance_info = response.instance.ok_or_else(|| {
@@ -558,6 +562,21 @@ pub async fn save_device_config(
 
     debug!("Saving instance {}", instance.name);
     let instance = instance.save(&mut *transaction).await?;
+    // The user confirmed on the enrollment screen that security keys may be used for the
+    // instance host (it differs from the Edge host they entered); keep only that exact host.
+    if let Some(host) = confirmed_rp_host.as_deref().filter(|host| {
+        xguard_client_core::proxy::fido2_host_to_confirm(&parsed_instance, &parsed_proxy)
+            .is_some_and(|expected| {
+                expected == xguard_client_core::proxy::normalize_confirmed_host(host)
+            })
+    }) {
+        xguard_client_core::database::models::instance::fido2_rp_host::save(
+            &mut *transaction,
+            instance.id,
+            host,
+        )
+        .await?;
+    }
     debug!("Saved instance {}", instance.name);
 
     let device = response.device.ok_or_else(|| {
@@ -602,7 +621,7 @@ pub async fn save_device_config(
         disconnect_all_tunnels(&handle).await?;
     }
 
-    let locations = push_service_locations(&instance).await?;
+    let locations = push_service_locations(&handle, &instance).await?;
 
     handle
         .emit(EventKey::InstanceUpdate.into(), ())
@@ -618,11 +637,14 @@ pub async fn save_device_config(
 
 /// Hands the instance's service locations to the background service (best effort: the
 /// configuration sync retries) and returns all of the instance's locations.
-async fn push_service_locations(instance: &Instance<Id>) -> Result<Vec<Location<Id>>, Error> {
+async fn push_service_locations(
+    handle: &AppHandle,
+    instance: &Instance<Id>,
+) -> Result<Vec<Location<Id>>, Error> {
     let locations = Location::find_by_instance_id(&*DB_POOL, instance.id, true).await?;
     trace!("Created following locations: {locations:#?}");
     if let Err(err) = sync_service_locations(&DB_POOL, instance).await {
-        warn!("Failed to hand service locations of {instance} to the background service: {err}");
+        ServiceLocationsErrorPayload::report(handle, &instance.name, &err);
     }
 
     Ok(locations)
@@ -875,9 +897,7 @@ pub async fn update_instance(
         // from before this refresh.
         forget_revision(instance.id);
         if let Err(err) = sync_service_locations(&DB_POOL, &instance).await {
-            warn!(
-                "Failed to hand service locations of {instance} to the background service: {err}"
-            );
+            ServiceLocationsErrorPayload::report(&app_handle, &instance.name, &err);
         }
 
         // The administrator may have switched bare tunnels off or on since the last refresh.
@@ -1133,9 +1153,8 @@ pub async fn delete_instance(instance_id: Id, handle: AppHandle) -> Result<(), E
     transaction.commit().await?;
     forget_revision(instance.id);
     if let Err(err) = remove_service_locations(&instance.uuid).await {
-        warn!(
-            "Failed to remove service locations of {instance} from the background service: {err}"
-        );
+        // Its always-on tunnels may stay up: tell the user instead of only logging.
+        ServiceLocationsErrorPayload::report(&handle, &instance.name, &err);
     }
 
     if was_disabled && !Instance::tunnels_disabled(&*DB_POOL).await? {
@@ -1208,9 +1227,8 @@ pub async fn delete_instance(instance_id: Id, handle: AppHandle) -> Result<(), E
     transaction.commit().await?;
     forget_revision(instance.id);
     if let Err(err) = remove_service_locations(&instance.uuid).await {
-        warn!(
-            "Failed to remove service locations of {instance} from the background service: {err}"
-        );
+        // Its always-on tunnels may stay up: tell the user instead of only logging.
+        ServiceLocationsErrorPayload::report(&handle, &instance.name, &err);
     }
 
     if was_disabled && !Instance::tunnels_disabled(&*DB_POOL).await? {
@@ -2677,15 +2695,25 @@ async fn run_fido2_mfa(
     result
 }
 
-/// The instance URL a security key is bound to: its domain is the relying party, its origin
-/// goes into the signed client data, and it must match the enrolled proxy's registrable domain.
-fn fido2_instance_url(instance: &Instance<Id>) -> Result<Url, String> {
+/// The instance URL a security key is bound to: its host is the relying party and its origin
+/// goes into the signed client data. The host must be exactly the Edge host the user enrolled
+/// with, or the instance host the user confirmed at enrollment
+/// ([`xguard_client_core::proxy::fido2_rp_host`]).
+async fn fido2_instance_url(instance: &Instance<Id>) -> Result<Url, String> {
     let instance_url =
         Url::parse(&instance.url).map_err(|err| format!("Invalid instance URL: {err}"))?;
     let proxy_url =
         Url::parse(&instance.proxy_url).map_err(|err| format!("Invalid Edge URL: {err}"))?;
-    crate::security_key::protocol::RelyingParty::for_instance_with_proxy(&instance_url, &proxy_url)
-        .map_err(|err| err.to_string())?;
+    let confirmed =
+        xguard_client_core::database::models::instance::fido2_rp_host::load(&*DB_POOL, instance.id)
+            .await
+            .map_err(|err| format!("Failed to read the confirmed security key host: {err}"))?;
+    crate::security_key::protocol::RelyingParty::for_instance_with_proxy(
+        &instance_url,
+        &proxy_url,
+        confirmed.as_deref(),
+    )
+    .map_err(|err| err.to_string())?;
     Ok(instance_url)
 }
 
@@ -2727,7 +2755,7 @@ pub async fn mfa_fido2_pin(
             Url::parse(&instance.proxy_url).map_err(|err| format!("Invalid Edge URL: {err}"))?
         }
     };
-    let instance_url = fido2_instance_url(&instance)?;
+    let instance_url = fido2_instance_url(&instance).await?;
     let contract = route
         .as_ref()
         .map_or(instance.mfa_contract, |route| route.contract);
@@ -2954,7 +2982,9 @@ pub async fn mfa_config_authorize_fido2(
         .await
         .map_err(|err| mfa_config_other(err.to_string()))?
         .ok_or_else(|| mfa_config_other("Instance not found"))?;
-    let instance_url = fido2_instance_url(&instance).map_err(mfa_config_other)?;
+    let instance_url = fido2_instance_url(&instance)
+        .await
+        .map_err(mfa_config_other)?;
 
     let challenge = mfa_config::mfa_config_fido2_challenge(
         session.proxy_url.clone(),
@@ -3154,7 +3184,9 @@ pub async fn mfa_config_setup_fido2(
         .await
         .map_err(|err| mfa_config_other(err.to_string()))?
         .ok_or_else(|| mfa_config_other("Instance not found"))?;
-    let instance_url = fido2_instance_url(&instance).map_err(mfa_config_other)?;
+    let instance_url = fido2_instance_url(&instance)
+        .await
+        .map_err(mfa_config_other)?;
 
     let started = mfa_config::mfa_config_setup_start(
         session.proxy_url.clone(),

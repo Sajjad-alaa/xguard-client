@@ -176,3 +176,84 @@ pub fn handle_deep_link(app_handle: &AppHandle, urls: &[Url]) {
         }
     }
 }
+
+/// Payload of `service-locations-error`: the background service refused or could not take an
+/// instance's service locations (always-on / pre-logon tunnels), so they may be stale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceLocationsErrorPayload {
+    pub instance: String,
+    pub message: String,
+}
+
+/// The same failure is shown again at most this often (the periodic sync retries).
+const SERVICE_LOCATIONS_ERROR_REPEAT: std::time::Duration = std::time::Duration::from_secs(600);
+
+static SERVICE_LOCATIONS_ERRORS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a failure is new for `instance` (or was last shown long enough ago).
+fn service_locations_error_is_new(instance: &str, message: &str, now: std::time::Instant) -> bool {
+    let mut shown = SERVICE_LOCATIONS_ERRORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh = shown.get(instance).is_none_or(|(last, at)| {
+        last != message || now.duration_since(*at) >= SERVICE_LOCATIONS_ERROR_REPEAT
+    });
+    if fresh {
+        if shown.len() > 64 {
+            shown.clear();
+        }
+        shown.insert(instance.to_owned(), (message.to_owned(), now));
+    }
+    fresh
+}
+
+impl ServiceLocationsErrorPayload {
+    /// Logs the failure and shows it in the UI (once per distinct failure and instance).
+    pub fn report(app_handle: &AppHandle, instance: &str, err: &impl std::fmt::Display) {
+        let message = err.to_string();
+        warn!(
+            "Failed to hand service locations of {instance} to the background service: {message}"
+        );
+        if !service_locations_error_is_new(instance, &message, std::time::Instant::now()) {
+            return;
+        }
+        let payload = Self {
+            instance: instance.to_owned(),
+            message,
+        };
+        if let Err(err) = app_handle.emit(EventKey::ServiceLocationsError.into(), payload) {
+            error!("Event ServiceLocationsError was not emitted. Reason: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_locations_error_tests {
+    use std::time::{Duration, Instant};
+
+    use super::service_locations_error_is_new;
+
+    #[test]
+    fn repeated_failures_are_shown_once_per_window() {
+        let start = Instant::now();
+        assert!(service_locations_error_is_new("sl-office", "denied", start));
+        assert!(!service_locations_error_is_new(
+            "sl-office",
+            "denied",
+            start + Duration::from_secs(60)
+        ));
+        assert!(service_locations_error_is_new(
+            "sl-office",
+            "unavailable",
+            start + Duration::from_secs(61)
+        ));
+        assert!(service_locations_error_is_new(
+            "sl-office",
+            "unavailable",
+            start + Duration::from_secs(61 + 600)
+        ));
+        assert!(service_locations_error_is_new("sl-lab", "denied", start));
+    }
+}

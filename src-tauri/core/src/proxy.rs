@@ -104,6 +104,66 @@ pub fn same_registrable_domain(a: &Url, b: &Url) -> bool {
     }
 }
 
+/// Lowercase host without a trailing dot.
+fn normalized_host(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+}
+
+/// Normalizes a host the user confirmed (`Core.Corp.Example.` -> `core.corp.example`).
+#[must_use]
+pub fn normalize_confirmed_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The FIDO2 relying party ID (host) for an instance, bound to exactly what the user chose:
+/// - the instance (Core) host equals the Edge host the user entered or confirmed, or
+/// - it equals the host the user explicitly confirmed on the enrollment screen
+///   (`confirmed_host`), for deployments where Core and Edge use different hosts.
+///
+/// Anything else is refused, including other hosts of the same registrable domain, so a
+/// server cannot point the ceremony at another relying party (an IdP or a sibling site).
+/// Both URLs must be HTTPS (or HTTP to loopback for development), and the relying party must be
+/// a domain name. Mirrored by the mobile app (`fido2RpHost` in `lib/data/fido2/protocol.dart`)
+/// with the same test vectors.
+pub fn fido2_rp_host(
+    instance_url: &Url,
+    proxy_url: &Url,
+    confirmed_host: Option<&str>,
+) -> Result<String, &'static str> {
+    validate_proxy_url(instance_url).map_err(|_| "the instance URL is not trusted HTTP(S)")?;
+    validate_proxy_url(proxy_url).map_err(|_| "the Edge URL is not trusted HTTP(S)")?;
+    if instance_url.domain().is_none() {
+        return Err("the instance URL has no domain name");
+    }
+    let host = normalized_host(instance_url).ok_or("the instance URL has no host")?;
+    let proxy_host = normalized_host(proxy_url).ok_or("the Edge URL has no host")?;
+    if host == proxy_host
+        || (is_loopback_proxy_url(instance_url) && is_loopback_proxy_url(proxy_url))
+        || confirmed_host.is_some_and(|confirmed| normalize_confirmed_host(confirmed) == host)
+    {
+        Ok(host)
+    } else {
+        Err("security keys are bound to the server you enrolled with; the instance host was not confirmed at enrollment")
+    }
+}
+
+/// The host to confirm at enrollment: the instance host when it differs from the Edge host the
+/// user entered (`None` when they match or the URLs are invalid).
+#[must_use]
+pub fn fido2_host_to_confirm(instance_url: &Url, proxy_url: &Url) -> Option<String> {
+    match fido2_rp_host(instance_url, proxy_url, None) {
+        Ok(_) => None,
+        Err(_) => {
+            let host = normalized_host(instance_url)?;
+            fido2_rp_host(instance_url, proxy_url, Some(&host))
+                .ok()
+                .map(|_| host)
+        }
+    }
+}
+
 /// Validates `base` as a proxy URL, strips any query/fragment, ensures a trailing slash on the
 /// path so a proxy path prefix is preserved, and joins `endpoint`.
 pub fn join_proxy_endpoint(base: &Url, endpoint: &str) -> Result<Url, String> {
@@ -218,6 +278,95 @@ mod tests {
             "api/v1/test"
         )
         .is_err());
+    }
+
+    /// Shared vectors with the mobile app (`test/fido2_protocol_test.dart`).
+    #[test]
+    fn fido2_rp_host_is_the_exact_enrolled_or_confirmed_host() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        // Same host as the Edge URL the user entered.
+        assert_eq!(
+            fido2_rp_host(
+                &u("https://vpn.corp.example/"),
+                &u("https://VPN.corp.example./x"),
+                None
+            ),
+            Ok("vpn.corp.example".into())
+        );
+        // Attack: a server points the ceremony at another host of the same registrable domain
+        // (or anywhere else) without the user having confirmed it.
+        for instance in [
+            "https://core.corp.example/",
+            "https://idp.corp.example/",
+            "https://login.microsoftonline.com/",
+            "https://corp.example.evil.com/",
+            "https://evil.co.uk/",
+        ] {
+            assert!(
+                fido2_rp_host(&u(instance), &u("https://vpn.corp.example/"), None).is_err(),
+                "{instance}"
+            );
+        }
+        // The host the user confirmed at enrollment, and only that one.
+        assert_eq!(
+            fido2_rp_host(
+                &u("https://core.corp.example/"),
+                &u("https://vpn.corp.example/"),
+                Some("Core.Corp.Example.")
+            ),
+            Ok("core.corp.example".into())
+        );
+        assert!(fido2_rp_host(
+            &u("https://idp.corp.example/"),
+            &u("https://vpn.corp.example/"),
+            Some("core.corp.example")
+        )
+        .is_err());
+        // Insecure or non-domain URLs never.
+        assert!(fido2_rp_host(
+            &u("http://vpn.corp.example/"),
+            &u("http://vpn.corp.example/"),
+            None
+        )
+        .is_err());
+        assert!(fido2_rp_host(&u("https://10.0.0.1/"), &u("https://10.0.0.1/"), None).is_err());
+        assert!(fido2_rp_host(
+            &u("https://u:p@vpn.corp.example/"),
+            &u("https://vpn.corp.example/"),
+            None
+        )
+        .is_err());
+        // Development: both on loopback.
+        assert_eq!(
+            fido2_rp_host(
+                &u("http://localhost:8000/"),
+                &u("http://127.0.0.1:8080/"),
+                None
+            ),
+            Ok("localhost".into())
+        );
+
+        assert_eq!(
+            fido2_host_to_confirm(
+                &u("https://core.corp.example/"),
+                &u("https://vpn.corp.example/")
+            ),
+            Some("core.corp.example".into())
+        );
+        assert_eq!(
+            fido2_host_to_confirm(
+                &u("https://vpn.corp.example/a"),
+                &u("https://vpn.corp.example/")
+            ),
+            None
+        );
+        assert_eq!(
+            fido2_host_to_confirm(
+                &u("http://core.corp.example/"),
+                &u("https://vpn.corp.example/")
+            ),
+            None
+        );
     }
 
     #[test]

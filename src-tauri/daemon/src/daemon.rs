@@ -69,8 +69,8 @@ use xguard_client_proto::xguard::client_types::{
 use crate::{
     config::Config,
     hwkey_service::{
-        authorize_admin, authorize_peer, peer_integrity, HwKeyService, InstanceRegistry, Peer,
-        PeerPolicy,
+        authorize_peer, may_act_on, may_change_machine_network, may_use_instance, peer_integrity,
+        HwKeyService, InstanceRegistry, Peer, PeerPolicy, ServerProbes,
     },
     VERSION,
 };
@@ -157,9 +157,69 @@ impl FactsSource for DaemonFacts {
     }
 }
 
+/// Who created each interface or monitor (`None`: created without a known peer, for example
+/// in unit tests). See [`may_act_on`].
+type Owners<K> = Mutex<HashMap<K, Option<String>>>;
+
+fn owner_of<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: &K) -> Option<Option<String>> {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
+fn set_owner<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: K, owner: Option<String>) {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, owner);
+}
+
+fn remove_owner<K: std::hash::Hash + Eq>(owners: &Owners<K>, key: &K) {
+    owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(key);
+}
+
+/// Whether a tunnel routes (at least) half of the IPv4 space or 1/16 of the IPv6 space. This
+/// covers `0.0.0.0/0` and `::/0` and the split-default variants (`0.0.0.0/1` +
+/// `128.0.0.0/1`, four `/2`s, ...), which capture the machine's traffic just the same.
+pub(crate) fn captures_default_route(config: &InterfaceConfiguration) -> bool {
+    use std::net::IpAddr;
+    let mut v4: u64 = 0;
+    let mut v6: u128 = 0;
+    let mut seen = std::collections::HashSet::new();
+    for mask in config.peers.iter().flat_map(|peer| &peer.allowed_ips) {
+        if !seen.insert((mask.address, mask.cidr)) {
+            continue;
+        }
+        match mask.address {
+            IpAddr::V4(_) => {
+                let host_bits = 32u32.saturating_sub(u32::from(mask.cidr.min(32)));
+                v4 = v4.saturating_add(1u64 << host_bits);
+            }
+            IpAddr::V6(_) => {
+                let host_bits = 128u32.saturating_sub(u32::from(mask.cidr.min(128)));
+                v6 = v6.saturating_add(if host_bits >= 128 {
+                    u128::MAX
+                } else {
+                    1u128 << host_bits
+                });
+            }
+        }
+    }
+    v4 >= 1u64 << 31 || v6 >= 1u128 << 124
+}
+
 pub(crate) struct DaemonService {
     // Map of running `WGApi`s; key is interface name.
     wgapis: Arc<RwLock<HashMap<IfName, WG>>>,
+    /// The account that created each interface.
+    interface_owners: Owners<IfName>,
+    /// The account that started each posture monitor.
+    monitor_owners: Owners<(String, i64)>,
     stats_period: Duration,
     stat_tasks: Arc<Mutex<HashMap<IfName, JoinHandle<()>>>>,
     /// Service-location tunnels, kept apart from the app's tunnels.
@@ -200,18 +260,31 @@ impl DaemonService {
     pub(crate) fn with_key_dir(stats_period: Duration, dir: std::path::PathBuf) -> Self {
         let hwkey = Arc::new(PlatformHwKeyStore::open_in(dir.clone()));
         let registry = Arc::new(InstanceRegistry::open(&dir));
+        let server_probes = Arc::new(ServerProbes::default());
+        let sink_probes = Arc::clone(&server_probes);
         Self {
             wgapis: Arc::new(RwLock::new(HashMap::new())),
+            interface_owners: Mutex::new(HashMap::new()),
+            monitor_owners: Mutex::new(HashMap::new()),
             stats_period,
             stat_tasks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(windows, target_os = "linux"))]
             service_locations: None,
-            posture: Arc::new(Monitors::new_with_signer(
-                Arc::new(DaemonFacts),
-                MonitorOptions::default(),
-                Some(hwkey.clone()),
+            posture: Arc::new(
+                Monitors::new_with_signer(
+                    Arc::new(DaemonFacts),
+                    MonitorOptions::default(),
+                    Some(hwkey.clone()),
+                )
+                .with_probe_sink(Arc::new(move |instance, location, probes| {
+                    sink_probes.record_location(instance, location, probes);
+                })),
+            ),
+            keys: Arc::new(HwKeyService::new(
+                Arc::clone(&hwkey),
+                registry,
+                server_probes,
             )),
-            keys: Arc::new(HwKeyService::new(Arc::clone(&hwkey), registry)),
             hwkey,
             peer_policy: PeerPolicy::Trusted,
             manifest: Arc::new(crate::integrity::manifest()),
@@ -229,12 +302,112 @@ impl DaemonService {
         authorize_peer(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
     }
 
-    fn authorize_admin<T>(
+    /// The caller may act on an interface or monitor owned by `owner`.
+    fn check_owner(
         &self,
-        request: &tonic::Request<T>,
+        peer: Option<&Peer>,
+        owner: Option<&str>,
         rpc: &str,
-    ) -> Result<Option<Peer>, Status> {
-        authorize_admin(&self.peer_policy, Peer::of(request), &self.manifest, rpc)
+    ) -> Result<(), Status> {
+        if may_act_on(&self.peer_policy, peer, owner) {
+            return Ok(());
+        }
+        warn!(
+            "Refused {rpc} from {:?}: owned by another user",
+            peer.map(|peer| peer.owner.as_str())
+        );
+        Err(Status::permission_denied(
+            "this belongs to another user; only its owner or an administrator may change it",
+        ))
+    }
+
+    /// The caller may use a registered instance (see [`may_use_instance`]); unknown instances
+    /// are left to the RPC's own checks.
+    fn check_instance_owner(
+        &self,
+        instance_id: &str,
+        peer: Option<&Peer>,
+        rpc: &str,
+    ) -> Result<(), Status> {
+        let Some(entry) = self.keys.registry.get(instance_id) else {
+            return Ok(());
+        };
+        if may_use_instance(&self.peer_policy, peer, entry.owner.as_deref()) {
+            return Ok(());
+        }
+        warn!("Refused {rpc} for instance {instance_id}: registered by another user");
+        Err(Status::permission_denied(
+            "the instance is registered by another user",
+        ))
+    }
+
+    /// Non-administrators see only what they own.
+    fn sees(&self, peer: Option<&Peer>, owner: Option<&str>) -> bool {
+        may_act_on(&self.peer_policy, peer, owner)
+    }
+
+    /// Administrators, or every caller when peers are not enforced (unit tests).
+    fn is_admin_caller(&self, peer: Option<&Peer>) -> bool {
+        matches!(self.peer_policy, PeerPolicy::Trusted) || peer.is_some_and(Peer::is_privileged)
+    }
+
+    /// Service locations from an unprivileged caller: only for an instance the service
+    /// registered and the caller owns, and only exactly what Core configured, which the service
+    /// polls from the pinned Edge URL itself with the request's device token.
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn check_service_locations_from_user(
+        &self,
+        request: &SaveServiceLocationsRequest,
+        instance: &StoredInstance,
+        peer: Option<&Peer>,
+    ) -> Result<(), Status> {
+        let proxy_url = Url::parse(&request.proxy_url)
+            .map_err(|_| Status::invalid_argument("invalid proxy URL"))?;
+        let entry = self.keys.known_instance(
+            &instance.instance_id,
+            Some(&proxy_url),
+            Some(&request.device_pubkey),
+        )?;
+        if entry.owner.as_deref() != peer.map(|peer| peer.owner.as_str()) {
+            // Unowned records are claimed through RegisterHardwareKey first.
+            warn!(
+                "Refused service locations for instance {}: not registered by the caller",
+                instance.instance_id
+            );
+            return Err(Status::permission_denied(
+                "the instance is not registered by this user",
+            ));
+        }
+        let token = request
+            .token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| Status::invalid_argument("the device token is required"))?;
+        if let Err(err) = self
+            .keys
+            .refresh_server_probes(&instance.instance_id, token)
+            .await
+        {
+            warn!("Could not fetch the configuration to check service locations: {err}");
+        }
+        let (server, force_all) = self
+            .keys
+            .server_probes
+            .server_locations(&instance.instance_id)
+            .ok_or_else(|| {
+                Status::unavailable("the service could not fetch the configuration from XGuard")
+            })?;
+        instance
+            .check_against_server(&server, force_all)
+            .map_err(|err| {
+                warn!(
+                    "Refused service locations for instance {}: {err}",
+                    instance.instance_id
+                );
+                Status::permission_denied(format!(
+                    "service locations differ from the server's configuration: {err}"
+                ))
+            })
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -404,12 +577,16 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<SaveServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize_admin(&request, "SaveServiceLocations")?;
+        let peer = self.authorize(&request, "SaveServiceLocations")?;
         let request = request.into_inner();
         let instance = StoredInstance::from_request(&request).map_err(|err| {
             warn!("Refused service locations from the app: {err}");
             Status::invalid_argument(err.to_string())
         })?;
+        if !self.is_admin_caller(peer.as_ref()) {
+            self.check_service_locations_from_user(&request, &instance, peer.as_ref())
+                .await?;
+        }
         let Some(manager) = &self.service_locations else {
             return Err(Status::unavailable("service locations are not running"));
         };
@@ -436,9 +613,12 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<DeleteServiceLocationsRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize_admin(&request, "DeleteServiceLocations")?;
+        let peer = self.authorize(&request, "DeleteServiceLocations")?;
         let instance_id = validate_instance_id(&request.into_inner().instance_id)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        // The owner may always remove its instance's service locations (and so stop stale
+        // always-on tunnels); records from before owners were kept, by any authorized caller.
+        self.check_instance_owner(&instance_id, peer.as_ref(), "DeleteServiceLocations")?;
         let Some(manager) = &self.service_locations else {
             return Ok(Response::new(()));
         };
@@ -478,7 +658,7 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<CreateInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "CreateInterface")?;
+        let peer = self.authorize(&request, "CreateInterface")?;
         debug!("Received a request to create a new interface");
         let request = request.into_inner();
         let mut config: InterfaceConfiguration = request
@@ -502,6 +682,30 @@ impl DesktopDaemonService for DaemonService {
                     format!("Invalid MTU {mtu}: expected 576..=9200"),
                 ));
             }
+        }
+
+        // Machine-wide changes: a full tunnel or system DNS servers. Only administrators and the
+        // user at the console may make them (another logged-in user could otherwise redirect the
+        // console user's traffic or DNS).
+        let mut normalized = config.clone();
+        normalize_allowed_ips(&mut normalized);
+        let full_tunnel = captures_default_route(&normalized);
+        let sets_dns = request
+            .dns
+            .as_deref()
+            .is_some_and(|dns| !dns.trim().is_empty());
+        if (full_tunnel || sets_dns)
+            && !may_change_machine_network(&self.peer_policy, peer.as_ref())
+        {
+            warn!(
+                "Refused CreateInterface {ifname} from {:?}: full tunnel ({full_tunnel}) or DNS \
+                 ({sets_dns}) outside the console session",
+                peer.as_ref().map(|peer| peer.owner.as_str())
+            );
+            return Err(Status::permission_denied(
+                "only an administrator or the user at the console may create a tunnel that routes \
+                 all traffic or changes DNS",
+            ));
         }
 
         let _span = info_span!("create_interface", interface_name = &ifname).entered();
@@ -545,6 +749,11 @@ impl DesktopDaemonService for DaemonService {
             }
         }
         wgapis_map.insert(ifname.clone(), wgapi);
+        set_owner(
+            &self.interface_owners,
+            ifname.clone(),
+            peer.map(|peer| peer.owner),
+        );
 
         debug!("Finished creating a new interface {ifname}");
         Ok(Response::new(()))
@@ -554,12 +763,14 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<RemoveInterfaceRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "RemoveInterface")?;
+        let peer = self.authorize(&request, "RemoveInterface")?;
         debug!("Received a request to remove an interface");
         let request = request.into_inner();
         let ifname = request.interface_name;
         let _span = info_span!("remove_interface", interface_name = &ifname).entered();
         debug!("Removing interface {ifname}");
+        let owner = owner_of(&self.interface_owners, &ifname).flatten();
+        self.check_owner(peer.as_ref(), owner.as_deref(), "RemoveInterface")?;
 
         // The session on this interface ended: stop its posture monitor (quarantined devices
         // keep reporting to lift the quarantine).
@@ -586,6 +797,7 @@ impl DesktopDaemonService for DaemonService {
             };
             wgapi
         };
+        remove_owner(&self.interface_owners, &ifname);
 
         #[cfg(not(windows))]
         {
@@ -614,9 +826,11 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<ReadInterfaceDataRequest>,
     ) -> Result<Response<Self::ReadInterfaceDataStream>, Status> {
-        self.authorize(&request, "ReadInterfaceData")?;
+        let peer = self.authorize(&request, "ReadInterfaceData")?;
         let request = request.into_inner();
         let ifname = request.interface_name.clone();
+        let owner = owner_of(&self.interface_owners, &ifname).flatten();
+        self.check_owner(peer.as_ref(), owner.as_deref(), "ReadInterfaceData")?;
         debug!(
             "Received a request to start a new network usage stats data stream for interface \
             {ifname}"
@@ -723,8 +937,9 @@ impl DesktopDaemonService for DaemonService {
 
     async fn verify_client_integrity(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ClientIntegrityResponse>, Status> {
+        self.authorize(&request, "VerifyClientIntegrity")?;
         debug!("Received VerifyClientIntegrity request");
         let (binaries_intact, mismatched) =
             tokio::task::spawn_blocking(crate::integrity::verify_installed)
@@ -742,11 +957,12 @@ impl DesktopDaemonService for DaemonService {
 
     async fn list_interfaces(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ListInterfacesResponse>, Status> {
+        let peer = self.authorize(&request, "ListInterfaces")?;
         debug!("Received ListInterfaces request");
 
-        // Collect interface names under a brief lock.
+        // Collect interface names under a brief lock; non-administrators see their own.
         let ifnames = {
             let Ok(wgapis_map) = self.wgapis.read() else {
                 error!("Failed to acquire read lock for WGApis");
@@ -754,6 +970,13 @@ impl DesktopDaemonService for DaemonService {
             };
             wgapis_map.keys().cloned().collect::<Vec<_>>()
         };
+        let ifnames: Vec<_> = ifnames
+            .into_iter()
+            .filter(|ifname| {
+                let owner = owner_of(&self.interface_owners, ifname).flatten();
+                self.sees(peer.as_ref(), owner.as_deref())
+            })
+            .collect();
 
         // Read each interface's data, acquiring and releasing the lock per interface
         // so that write operations (create/remove) can interleave.
@@ -799,8 +1022,13 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<PostureMonitorRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "StartPostureMonitor")?;
+        let peer = self.authorize(&request, "StartPostureMonitor")?;
         let target = posture_target(request.into_inner())?;
+        let key = (target.instance_id.clone(), target.location_id);
+        // Replacing a running monitor stops it: only its owner (or an administrator) may.
+        if let Some(owner) = owner_of(&self.monitor_owners, &key) {
+            self.check_owner(peer.as_ref(), owner.as_deref(), "StartPostureMonitor")?;
+        }
         // Only instances the service registered itself, at the URL and with the device key it
         // registered; an unknown instance is registered first (with Core's confirmation).
         if self
@@ -814,13 +1042,17 @@ impl DesktopDaemonService for DaemonService {
         {
             let response = self
                 .keys
-                .register(RegisterHardwareKeyRequest {
-                    instance_id: target.instance_id.clone(),
-                    proxy_url: target.proxy_url.to_string(),
-                    device_pubkey: target.pubkey.clone(),
-                    token: target.token.clone(),
-                    rotation: None,
-                })
+                .register(
+                    RegisterHardwareKeyRequest {
+                        instance_id: target.instance_id.clone(),
+                        proxy_url: target.proxy_url.to_string(),
+                        device_pubkey: target.pubkey.clone(),
+                        token: target.token.clone(),
+                        rotation: None,
+                    },
+                    &self.peer_policy,
+                    peer.as_ref(),
+                )
                 .await?;
             if response.state != RegisterHardwareKeyState::Registered as i32 {
                 warn!(
@@ -838,11 +1070,50 @@ impl DesktopDaemonService for DaemonService {
                 Some(&target.pubkey),
             )?;
         }
+        self.check_instance_owner(&target.instance_id, peer.as_ref(), "StartPostureMonitor")?;
+        // Evaluate only what Core configured for this location: the config the service polled
+        // from the pinned Edge URL or received with a challenge, never the caller's.
+        let mut target = target;
+        if self
+            .keys
+            .server_probes
+            .get(&target.instance_id, target.location_id)
+            .is_none()
+        {
+            if let Err(err) = self
+                .keys
+                .refresh_server_probes(&target.instance_id, &target.token)
+                .await
+            {
+                debug!("Could not fetch the posture configuration from Edge: {err}");
+            }
+        }
+        // Without a stored config the monitor starts empty; Core sends the location's probes
+        // with the first challenge, before the first scan.
+        target.probes = self
+            .keys
+            .server_probes
+            .get(&target.instance_id, target.location_id)
+            .unwrap_or_default();
         let location = target.location_name.clone();
         self.posture.start(target).map_err(|err| {
             warn!("Refused a posture monitor request from the app: {err}");
             Status::invalid_argument(err)
         })?;
+        {
+            let running: std::collections::HashSet<(String, i64)> = self
+                .posture
+                .list()
+                .into_iter()
+                .map(|status| (status.instance_id, status.location_id))
+                .collect();
+            let mut owners = self
+                .monitor_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owners.retain(|key, _| running.contains(key));
+            owners.insert(key, peer.map(|peer| peer.owner));
+        }
         info!("Started continuous posture monitoring for location {location}");
         Ok(Response::new(()))
     }
@@ -851,8 +1122,25 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<StopPostureMonitorRequest>,
     ) -> Result<Response<()>, Status> {
-        self.authorize(&request, "StopPostureMonitor")?;
+        let peer = self.authorize(&request, "StopPostureMonitor")?;
         let request = request.into_inner();
+        let key = (request.instance_id.clone(), request.location_id);
+        match owner_of(&self.monitor_owners, &key) {
+            Some(owner) => {
+                self.check_owner(peer.as_ref(), owner.as_deref(), "StopPostureMonitor")?;
+            }
+            // A running monitor without a recorded owner: only an administrator may stop it.
+            None if self
+                .posture
+                .list()
+                .iter()
+                .any(|status| status.instance_id == key.0 && status.location_id == key.1) =>
+            {
+                self.check_owner(peer.as_ref(), None, "StopPostureMonitor")?;
+            }
+            None => {}
+        }
+        remove_owner(&self.monitor_owners, &key);
         if self.posture.stop(&request.instance_id, request.location_id) {
             info!(
                 "Stopped continuous posture monitoring for location {}",
@@ -864,11 +1152,20 @@ impl DesktopDaemonService for DaemonService {
 
     async fn list_posture_monitors(
         &self,
-        _request: tonic::Request<()>,
+        request: tonic::Request<()>,
     ) -> Result<Response<ListPostureMonitorsResponse>, Status> {
-        Ok(Response::new(ListPostureMonitorsResponse {
-            monitors: self.posture.list(),
-        }))
+        let peer = self.authorize(&request, "ListPostureMonitors")?;
+        let monitors = self
+            .posture
+            .list()
+            .into_iter()
+            .filter(|status| {
+                let key = (status.instance_id.clone(), status.location_id);
+                let owner = owner_of(&self.monitor_owners, &key).flatten();
+                self.sees(peer.as_ref(), owner.as_deref())
+            })
+            .collect();
+        Ok(Response::new(ListPostureMonitorsResponse { monitors }))
     }
 
     async fn get_hardware_key(
@@ -899,11 +1196,21 @@ impl DesktopDaemonService for DaemonService {
         &self,
         request: tonic::Request<RegisterHardwareKeyRequest>,
     ) -> Result<Response<RegisterHardwareKeyResponse>, Status> {
-        self.authorize(&request, "RegisterHardwareKey")?;
-        self.keys
-            .register(request.into_inner())
-            .await
-            .map(Response::new)
+        let peer = self.authorize(&request, "RegisterHardwareKey")?;
+        let request = request.into_inner();
+        let (instance_id, token) = (request.instance_id.clone(), request.token.clone());
+        let response = self
+            .keys
+            .register(request, &self.peer_policy, peer.as_ref())
+            .await?;
+        if response.state == RegisterHardwareKeyState::Registered as i32 {
+            // The app registers before every signed start: fetch the location probe configs
+            // the service will evaluate (reused for 30 seconds).
+            if let Err(err) = self.keys.refresh_server_probes(&instance_id, &token).await {
+                warn!("Could not fetch the posture configuration of instance {instance_id}: {err}");
+            }
+        }
+        Ok(Response::new(response))
     }
 
     async fn sign_device_start(
@@ -911,6 +1218,11 @@ impl DesktopDaemonService for DaemonService {
         request: tonic::Request<SignDeviceStartRequest>,
     ) -> Result<Response<SignDeviceStartResponse>, Status> {
         let peer = self.authorize(&request, "SignDeviceStart")?;
+        self.check_instance_owner(
+            &request.get_ref().instance_id,
+            peer.as_ref(),
+            "SignDeviceStart",
+        )?;
         let manifest = Arc::clone(&self.manifest);
         let integrity =
             tokio::task::spawn_blocking(move || peer_integrity(peer.as_ref(), &manifest))
@@ -1243,6 +1555,7 @@ mod tests {
                     device_pubkey: "device-public-key".into(),
                     fingerprint: key.fingerprint.clone(),
                     backing: "software".into(),
+                    owner: None,
                 },
             )
             .unwrap();
@@ -1354,6 +1667,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
         pin(&service, "https://edge.example.com");
+        // The config Core delivered for location 4 (with a challenge).
+        service.keys.server_probes.record_location(
+            INSTANCE,
+            4,
+            &PostureProbeConfig {
+                forbidden_processes: vec!["NGROK".into()],
+                ..Default::default()
+            },
+        );
         let nonce = "b".repeat(64);
         let response = service
             .keys
@@ -1364,8 +1686,9 @@ mod tests {
                     purpose: Purpose::PostureConnect as i32,
                     nonce: nonce.clone(),
                     collect_facts: true,
+                    // The caller's config is never evaluated.
                     probes: Some(PostureProbeConfig {
-                        forbidden_processes: vec!["NGROK".into()],
+                        forbidden_processes: vec!["caller-chosen".into()],
                         trusted_root_sha256: vec![],
                         ..Default::default()
                     }),
@@ -1394,6 +1717,111 @@ mod tests {
             ),
             &response.hardware_signature.unwrap().signature,
         );
+    }
+
+    /// Attack: a local caller passes its own probe config (a registry value or a file path it
+    /// cannot read) to SignDeviceStart and learns the result from the facts the service
+    /// collected as SYSTEM / root. The service evaluates only Core's config for the location.
+    #[tokio::test]
+    async fn sign_device_start_evaluates_only_server_delivered_probes() {
+        use wiremock::{
+            matchers::{body_partial_json, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        use xguard_client_proto::xguard::client_types::{
+            DeviceConfig, DeviceConfigResponse, HardwareKeySignaturePurpose as Purpose,
+            PostureCustomCheck, PostureCustomCheckKind,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf());
+        let edge = MockServer::start().await;
+        pin(&service, &edge.uri());
+        let secret_probe = PostureCustomCheck {
+            kind: PostureCustomCheckKind::FileExists as i32,
+            path: Some("/root/.ssh/id_ed25519".into()),
+            ..Default::default()
+        };
+        let request = || SignDeviceStartRequest {
+            instance_id: INSTANCE.into(),
+            location_id: 4,
+            purpose: Purpose::PostureConnect as i32,
+            nonce: "e".repeat(64),
+            collect_facts: true,
+            probes: Some(PostureProbeConfig {
+                forbidden_processes: vec!["attacker".into()],
+                custom_checks: vec![secret_probe.clone()],
+                ..Default::default()
+            }),
+        };
+        // Nothing from Core yet: nothing is collected for the caller.
+        let err = service
+            .sign_device_start(tonic::Request::new(request()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+
+        // The service polls the instance's configuration from the pinned Edge URL itself.
+        let config = DeviceConfigResponse {
+            configs: vec![
+                DeviceConfig {
+                    network_id: 4,
+                    posture_probes: Some(PostureProbeConfig {
+                        forbidden_processes: vec!["frpc".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                DeviceConfig {
+                    network_id: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/poll"))
+            .and(body_partial_json(
+                serde_json::json!({"token": "polling-token"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "device_config": config })),
+            )
+            .expect(1)
+            .mount(&edge)
+            .await;
+        service
+            .keys
+            .refresh_server_probes(INSTANCE, "polling-token")
+            .await
+            .unwrap();
+        // A second refresh within 30 seconds reuses the poll (the mock expects one call).
+        service
+            .keys
+            .refresh_server_probes(INSTANCE, "polling-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            service.keys.server_probes.get(INSTANCE, 5),
+            Some(PostureProbeConfig::default())
+        );
+
+        let response = service
+            .keys
+            .sign_start(request(), &FakeFacts, Default::default())
+            .await
+            .unwrap();
+        let facts = response.facts.unwrap();
+        // Core's watchlist was evaluated, the caller's never.
+        assert_eq!(facts.process_watchlist_digest.as_deref(), Some("frpc"));
+        assert!(facts.custom_check_results.is_empty());
+        assert!(response.hardware_signature.is_some());
+        // An unregistered instance is never polled.
+        assert!(service
+            .keys
+            .refresh_server_probes("11111111-2222-3333-4444-555555555555", "t")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1537,19 +1965,12 @@ mod tests {
 
     #[test]
     fn peer_policy_checks_group_and_running_executable() {
-        use crate::hwkey_service::authorize_peer;
+        use crate::hwkey_service::{authorize_admin, authorize_peer};
         let own_pid = i32::try_from(std::process::id()).unwrap();
         let enforce = PeerPolicy::Enforce {
             group_gid: Some(4242),
         };
-        let peer = |uid, gid, pid| {
-            Some(Peer {
-                uid,
-                gid,
-                pid,
-                is_admin: uid == 0,
-            })
-        };
+        let peer = |uid, gid, pid| Some(test_peer(uid, gid, pid));
         // Tests calling the RPCs directly have no peer.
         assert!(authorize_peer(&PeerPolicy::Trusted, None, &[], "Rpc").is_ok());
         // The real socket always has one.
@@ -1576,6 +1997,506 @@ mod tests {
         let integrity = peer_integrity(peer(1000, 4242, Some(own_pid)).as_ref(), &other);
         assert_eq!(integrity.executable_ok, Some(false));
         assert_eq!(integrity.traced, Some(false));
+    }
+
+    fn test_peer(uid: u32, gid: u32, pid: Option<i32>) -> Peer {
+        Peer {
+            uid,
+            gid,
+            pid,
+            is_admin: uid == 0,
+            owner: format!("uid:{uid}"),
+            console: true,
+            image_path: None,
+        }
+    }
+
+    fn as_peer<T>(message: T, peer: &Peer) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.extensions_mut().insert(peer.clone());
+        request
+    }
+
+    #[test]
+    fn full_tunnel_detection_covers_split_default_routes() {
+        use std::str::FromStr;
+        use xguard_wireguard_rs::{key::Key, net::IpAddrMask, peer::Peer as WgPeer};
+        let config = |ips: &[&str]| {
+            let mut peer =
+                WgPeer::new(Key::from_str("MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=").unwrap());
+            peer.allowed_ips = ips
+                .iter()
+                .map(|ip| IpAddrMask::from_str(ip).unwrap())
+                .collect();
+            InterfaceConfiguration {
+                name: "wg0".into(),
+                prvkey: String::new(),
+                addresses: vec![],
+                port: 0,
+                peers: vec![peer],
+                mtu: None,
+                fwmark: None,
+            }
+        };
+        for full in [
+            &["0.0.0.0/0"][..],
+            &["::/0"],
+            &["0.0.0.0/1", "128.0.0.0/1"],
+            &["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"],
+            &["10.0.0.0/8", "0.0.0.0/1"],
+            &["2000::/3"],
+            &["2000::/4", "3000::/4"],
+        ] {
+            assert!(captures_default_route(&config(full)), "{full:?}");
+        }
+        for split in [
+            &["10.0.0.0/8"][..],
+            &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
+            &["fd00::/8"],
+            &["0.0.0.0/2"],
+            // The same network listed twice is counted once.
+            &["0.0.0.0/2", "0.0.0.0/2"],
+        ] {
+            assert!(!captures_default_route(&config(split)), "{split:?}");
+        }
+    }
+
+    #[test]
+    fn ownership_and_console_rules() {
+        use crate::hwkey_service::{may_act_on, may_change_machine_network};
+        let enforce = PeerPolicy::Enforce {
+            group_gid: Some(4242),
+        };
+        let alice = test_peer(1000, 4242, None);
+        let mut bob = test_peer(1001, 4242, None);
+        let root = test_peer(0, 0, None);
+        assert!(may_act_on(&enforce, Some(&alice), Some("uid:1000")));
+        assert!(!may_act_on(&enforce, Some(&bob), Some("uid:1000")));
+        assert!(may_act_on(&enforce, Some(&root), Some("uid:1000")));
+        // Nothing recorded (created before owners were recorded): administrators only.
+        assert!(!may_act_on(&enforce, Some(&alice), None));
+        assert!(may_act_on(&enforce, Some(&root), None));
+        assert!(!may_act_on(&enforce, None, Some("uid:1000")));
+        assert!(may_act_on(&PeerPolicy::Trusted, None, None));
+
+        assert!(may_change_machine_network(&enforce, Some(&alice)));
+        bob.console = false;
+        assert!(!may_change_machine_network(&enforce, Some(&bob)));
+        assert!(may_change_machine_network(&enforce, Some(&root)));
+        assert!(!may_change_machine_network(&enforce, None));
+
+        assert_eq!(
+            crate::hwkey_service::parse_seat_active_uid("# logind\nACTIVE=c2\nACTIVE_UID=1000\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            crate::hwkey_service::parse_seat_active_uid("ACTIVE=\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_caller_image_must_be_in_the_install_folder() {
+        use crate::hwkey_service::caller_image_in_install_dir;
+        let dir = r"C:\Program Files\XGuard";
+        assert!(caller_image_in_install_dir(
+            r"C:\Program Files\XGuard\xguard-client.exe",
+            dir
+        ));
+        assert!(caller_image_in_install_dir(
+            r"\\?\c:\program files\xguard\XGUARD-CLI.EXE",
+            r"C:\Program Files\XGuard\"
+        ));
+        for bad in [
+            r"C:\Users\mallory\xguard-client.exe",
+            r"C:\Program Files\XGuard\sub\xguard-client.exe",
+            r"C:\Program Files\XGuardEvil\xguard-client.exe",
+            r"\\attacker\share\Program Files\XGuard\xguard-client.exe",
+            r"C:\Program Files\XGuard\xguard-client.dll",
+            r"C:\Program Files\XGuard\.exe",
+            "",
+        ] {
+            assert!(!caller_image_in_install_dir(bad, dir), "accepted {bad:?}");
+        }
+        assert!(!caller_image_in_install_dir(
+            r"C:\Program Files\XGuard\xguard-client.exe",
+            ""
+        ));
+    }
+
+    /// Attack: a second interactive user removes the console user's tunnel, stops their
+    /// posture monitor, reads their monitors and brings up a full tunnel with their own DNS.
+    #[tokio::test]
+    async fn other_users_cannot_touch_interfaces_or_monitors_they_do_not_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().to_path_buf())
+            .with_peer_policy(PeerPolicy::Enforce {
+                group_gid: Some(4242),
+            });
+        pin(&service, "http://127.0.0.1:9");
+        let alice = test_peer(1000, 4242, None);
+        let mut mallory = test_peer(1001, 4242, None);
+        mallory.console = false;
+        let root = test_peer(0, 0, None);
+
+        // Alice's tunnel (recorded as created by her).
+        set_owner(
+            &service.interface_owners,
+            "wg0".into(),
+            Some(alice.owner.clone()),
+        );
+        let remove = || RemoveInterfaceRequest {
+            interface_name: "wg0".into(),
+            endpoint: String::new(),
+        };
+        let err = service
+            .remove_interface(as_peer(remove(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .read_interface_data(as_peer(
+                ReadInterfaceDataRequest {
+                    interface_name: "wg0".into(),
+                },
+                &mallory,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // The owner and root get past the ownership check (the interface itself is not real).
+        for peer in [&alice, &root] {
+            let err = service
+                .remove_interface(as_peer(remove(), peer))
+                .await
+                .unwrap_err();
+            assert_ne!(err.code(), Code::PermissionDenied);
+            set_owner(
+                &service.interface_owners,
+                "wg0".into(),
+                Some(alice.owner.clone()),
+            );
+        }
+
+        // Full tunnel or DNS from outside the console session: refused before anything changes.
+        let wg_config = |allowed: &str| xguard_client_proto::xguard::client::v1::InterfaceConfig {
+            name: "wg7".into(),
+            prvkey: "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=".into(),
+            address: "10.6.0.2/32".into(),
+            port: 0,
+            peers: vec![xguard_client_proto::xguard::client::v1::Peer {
+                public_key: <xguard_wireguard_rs::key::Key as std::str::FromStr>::from_str(
+                    "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=",
+                )
+                .unwrap()
+                .to_lower_hex(),
+                allowed_ips: vec![allowed.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (allowed, dns) in [
+            ("0.0.0.0/0", None),
+            ("0.0.0.0/1", None),
+            ("10.6.0.0/24", Some("10.6.0.1".to_string())),
+        ] {
+            let err = service
+                .create_interface(as_peer(
+                    CreateInterfaceRequest {
+                        config: Some(wg_config(allowed)),
+                        dns,
+                    },
+                    &mallory,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{allowed}");
+        }
+
+        // Alice's posture monitor.
+        let mut request = posture_request("http://127.0.0.1:9");
+        request.interface_name = String::new();
+        service
+            .start_posture_monitor(as_peer(request.clone(), &alice))
+            .await
+            .unwrap();
+        let stop = || StopPostureMonitorRequest {
+            instance_id: INSTANCE.into(),
+            location_id: 3,
+        };
+        let err = service
+            .stop_posture_monitor(as_peer(stop(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // Replacing it would stop it too.
+        let err = service
+            .start_posture_monitor(as_peer(request.clone(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let list = |peer: &Peer| {
+            let request = as_peer((), peer);
+            let service = &service;
+            async move {
+                service
+                    .list_posture_monitors(request)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .monitors
+                    .len()
+            }
+        };
+        assert_eq!(list(&mallory).await, 0);
+        assert_eq!(list(&alice).await, 1);
+        assert_eq!(list(&root).await, 1);
+        service
+            .stop_posture_monitor(as_peer(stop(), &alice))
+            .await
+            .unwrap();
+        assert!(service.posture.list().is_empty());
+        service.posture.stop_all();
+    }
+
+    /// Regression and attack: the GUI (an unprivileged member of the XGuard group) must be able
+    /// to save and delete the service locations of the instance it registered, but neither
+    /// another user nor the GUI itself may plant tunnels Core did not configure (a full tunnel
+    /// or its own DNS) as always-on tunnels of the SYSTEM service.
+    #[tokio::test]
+    async fn service_location_writes_are_owner_checked_and_match_the_server() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        use xguard_client_proto::xguard::{
+            client::v1::{ServiceLocation, ServiceLocationMode as DaemonMode},
+            client_types::{
+                DeviceConfig, DeviceConfigResponse, InstanceInfo, ServiceLocationMode as CoreMode,
+            },
+        };
+        const SERVER_KEY: &str = "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=";
+        const DEVICE_KEY: &str = "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=";
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::service_locations::store::Store::new(dir.path().join("sl"));
+        let manager = Arc::new(tokio::sync::Mutex::new(ServiceLocationManager::new(store)));
+        let service = DaemonService::with_key_dir(Duration::default(), dir.path().join("keys"))
+            .with_service_locations(Arc::clone(&manager))
+            .with_peer_policy(PeerPolicy::Enforce {
+                group_gid: Some(4242),
+            });
+        let edge = MockServer::start().await;
+        let config = DeviceConfigResponse {
+            instance: Some(InstanceInfo::default()),
+            configs: vec![DeviceConfig {
+                network_id: 7,
+                network_name: "DC".into(),
+                assigned_ip: "10.7.0.2/32".into(),
+                pubkey: SERVER_KEY.into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: "10.7.0.0/24".into(),
+                dns: Some("10.7.0.1".into()),
+                service_location_mode: Some(CoreMode::Alwayson as i32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "device_config": config })),
+            )
+            .mount(&edge)
+            .await;
+        let key = service.hwkey.get_key_sync(INSTANCE).unwrap();
+        let alice = test_peer(1000, 4242, None);
+        let mallory = test_peer(1001, 4242, None);
+        let root = test_peer(0, 0, None);
+        service
+            .keys
+            .registry
+            .record(
+                INSTANCE,
+                crate::hwkey_service::RegisteredInstance {
+                    proxy_url: Url::parse(&edge.uri()).unwrap().to_string(),
+                    device_pubkey: "device-public-key".into(),
+                    fingerprint: key.fingerprint,
+                    backing: "software".into(),
+                    owner: Some(alice.owner.clone()),
+                },
+            )
+            .unwrap();
+
+        let location = ServiceLocation {
+            name: "DC".into(),
+            address: "10.7.0.2/32".into(),
+            pubkey: SERVER_KEY.into(),
+            endpoint: "vpn.example.com:51820".into(),
+            allowed_ips: "10.7.0.0/24".into(),
+            keepalive_interval: 25,
+            dns: "10.7.0.1".into(),
+            mode: DaemonMode::AlwaysOn as i32,
+            core_location_id: 7,
+            posture_check_required: false,
+            mtu: None,
+        };
+        let save = |location: ServiceLocation| SaveServiceLocationsRequest {
+            service_locations: vec![location],
+            instance_id: INSTANCE.into(),
+            private_key: DEVICE_KEY.into(),
+            proxy_url: edge.uri(),
+            device_pubkey: "device-public-key".into(),
+            token: Some("polling-token".into()),
+        };
+        let stored = || manager.try_lock().unwrap().store().load_all().len();
+
+        // The owner saves exactly what Core configured.
+        service
+            .save_service_locations(as_peer(save(location.clone()), &alice))
+            .await
+            .unwrap();
+        assert_eq!(stored(), 1);
+
+        // Another user may neither overwrite nor delete them.
+        let err = service
+            .save_service_locations(as_peer(save(location.clone()), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let delete = || DeleteServiceLocationsRequest {
+            instance_id: INSTANCE.into(),
+        };
+        let err = service
+            .delete_service_locations(as_peer(delete(), &mallory))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(stored(), 1);
+
+        // Nothing Core did not configure: a full tunnel, other DNS, other routes, an unknown
+        // location or another mode.
+        for (field, tampered) in [
+            (
+                "full tunnel",
+                ServiceLocation {
+                    allowed_ips: "0.0.0.0/0, ::/0".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "dns",
+                ServiceLocation {
+                    dns: "203.0.113.53".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "routes",
+                ServiceLocation {
+                    allowed_ips: "10.7.0.0/24, 192.168.0.0/16".into(),
+                    ..location.clone()
+                },
+            ),
+            (
+                "location",
+                ServiceLocation {
+                    core_location_id: 8,
+                    ..location.clone()
+                },
+            ),
+            (
+                "mode",
+                ServiceLocation {
+                    mode: DaemonMode::PreLogon as i32,
+                    ..location.clone()
+                },
+            ),
+            (
+                "endpoint",
+                ServiceLocation {
+                    endpoint: "evil.example.com:51820".into(),
+                    ..location.clone()
+                },
+            ),
+        ] {
+            let err = service
+                .save_service_locations(as_peer(save(tampered), &alice))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{field}");
+        }
+        // The token is needed to fetch the configuration.
+        let mut tokenless = save(location.clone());
+        tokenless.token = None;
+        let err = service
+            .save_service_locations(as_peer(tokenless, &alice))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Administrators are trusted as before.
+        service
+            .save_service_locations(as_peer(
+                save(ServiceLocation {
+                    allowed_ips: "0.0.0.0/0".into(),
+                    ..location.clone()
+                }),
+                &root,
+            ))
+            .await
+            .unwrap();
+
+        // The owner can always delete (stale always-on tunnels go away).
+        service
+            .delete_service_locations(as_peer(delete(), &alice))
+            .await
+            .unwrap();
+        assert_eq!(stored(), 0);
+    }
+
+    #[test]
+    fn force_all_traffic_policy_allows_default_routes_for_service_locations() {
+        use crate::service_locations::store::{ServerLocation, StoredInstance};
+        use xguard_client_proto::xguard::client::v1::{
+            ServiceLocation, ServiceLocationMode as DaemonMode,
+        };
+        let request = |allowed: &str| SaveServiceLocationsRequest {
+            service_locations: vec![ServiceLocation {
+                name: "DC".into(),
+                address: "10.7.0.2".into(),
+                pubkey: "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: allowed.into(),
+                mode: DaemonMode::PreLogon as i32,
+                core_location_id: 7,
+                ..Default::default()
+            }],
+            instance_id: INSTANCE.into(),
+            private_key: "GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=".into(),
+            ..Default::default()
+        };
+        let server = HashMap::from([(
+            7,
+            ServerLocation {
+                address: "10.7.0.2/32".into(),
+                pubkey: "MRdvQKmpX4TqHHv6TQ0sRvZ+i6Y+2nGh8w1Aun6Z9zA=".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: "10.7.0.0/24".into(),
+                dns: None,
+                service_location_mode: Some(2),
+            },
+        )]);
+        let full = StoredInstance::from_request(&request("0.0.0.0/0, ::/0")).unwrap();
+        assert!(full.check_against_server(&server, false).is_err());
+        assert!(full.check_against_server(&server, true).is_ok());
+        // Order and spacing do not matter; a different split route does.
+        let split = StoredInstance::from_request(&request(" 10.7.0.0/24 ")).unwrap();
+        assert!(split.check_against_server(&server, false).is_ok());
+        let wider = StoredInstance::from_request(&request("10.0.0.0/8")).unwrap();
+        assert!(wider.check_against_server(&server, true).is_err());
     }
 
     #[tokio::test]
@@ -1631,6 +2552,30 @@ mod tests {
             .get_hardware_key(tonic::Request::new(GetHardwareKeyRequest {
                 instance_id: INSTANCE.into(),
             }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // The read RPCs are authorized too.
+        let err = service
+            .verify_client_integrity(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .list_interfaces(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        let err = service
+            .list_posture_monitors(tonic::Request::new(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // A caller outside the XGuard group is refused as well.
+        let outsider = test_peer(1002, 1002, None);
+        let err = service
+            .list_interfaces(as_peer((), &outsider))
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied);

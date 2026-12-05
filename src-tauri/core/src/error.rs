@@ -46,6 +46,8 @@ pub enum Error {
     CoreNotEnterprise,
     #[error("Tunnels are disabled by the server administrator")]
     TunnelsDisabled,
+    #[error("WireGuard tunnels are disabled by the administrator of {0}")]
+    TunnelsDisabledBy(String),
     #[error("Instance has no config polling token")]
     NoToken,
     #[error("Failed to lock app state member.")]

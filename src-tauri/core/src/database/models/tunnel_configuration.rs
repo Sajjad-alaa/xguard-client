@@ -9,13 +9,14 @@ use std::{
 };
 
 use block2::RcBlock;
-use xguard_client_common::dns_owned;
-use xguard_wireguard_rs::{key::Key, net::IpAddrMask, peer::Peer};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_foundation::{
-    ns_string, NSDictionary, NSError, NSMutableArray, NSMutableDictionary, NSNumber, NSString,
+    ns_string, NSData, NSDictionary, NSError, NSMutableArray, NSMutableDictionary, NSNumber,
+    NSString,
 };
 use objc2_network_extension::{NETunnelProviderManager, NETunnelProviderProtocol, NEVPNStatus};
+use xguard_client_common::dns_owned;
+use xguard_wireguard_rs::{key::Key, net::IpAddrMask, peer::Peer};
 
 use crate::{
     connection::apple::{
@@ -26,8 +27,81 @@ use crate::{
         DB_POOL,
     },
     error::Error,
+    tunnel_secrets::{keychain_account, TunnelSecrets, KEYCHAIN_SERVICE},
     DEFAULT_ROUTE_IPV4, DEFAULT_ROUTE_IPV6,
 };
+
+/// Stores `secrets` as the Keychain item of `account` (replacing an earlier one) and returns
+/// its persistent reference, for `passwordReference`.
+fn store_secrets_in_keychain(account: &str, secrets: &TunnelSecrets) -> Result<Vec<u8>, String> {
+    use core_foundation::{
+        base::{CFRelease, CFType, CFTypeRef, TCFType},
+        boolean::CFBoolean,
+        data::CFData,
+        dictionary::CFDictionary,
+        string::CFString,
+    };
+    use security_framework_sys::{
+        base::errSecSuccess,
+        item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
+            kSecReturnPersistentRef, kSecValueData,
+        },
+        keychain_item::{SecItemAdd, SecItemDelete},
+    };
+
+    let json = serde_json::to_vec(secrets).map_err(|err| err.to_string())?;
+    let key = |k| unsafe { CFString::wrap_under_get_rule(k) };
+    let query = CFDictionary::from_CFType_pairs(&[
+        (
+            key(unsafe { kSecClass }),
+            unsafe { CFString::wrap_under_get_rule(kSecClassGenericPassword) }.as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrService }),
+            CFString::new(KEYCHAIN_SERVICE).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrAccount }),
+            CFString::new(account).as_CFType(),
+        ),
+    ]);
+    // A missing item is fine; anything else shows up when adding.
+    unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+
+    let attributes: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[
+        (
+            key(unsafe { kSecClass }),
+            unsafe { CFString::wrap_under_get_rule(kSecClassGenericPassword) }.as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrService }),
+            CFString::new(KEYCHAIN_SERVICE).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrAccount }),
+            CFString::new(account).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(&json).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecReturnPersistentRef }),
+            CFBoolean::true_value().as_CFType(),
+        ),
+    ]);
+    let mut result: CFTypeRef = std::ptr::null();
+    let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), &mut result) };
+    if status != errSecSuccess || result.is_null() {
+        if !result.is_null() {
+            unsafe { CFRelease(result) };
+        }
+        return Err(format!("SecItemAdd failed with status {status}"));
+    }
+    let reference = unsafe { CFData::wrap_under_create_rule(result.cast()) };
+    Ok(reference.bytes().to_vec())
+}
 
 /// Try to get `Id` out of manager. ID is embedded in configuration dictionary under `key`.
 pub fn id_from_manager(manager: &NETunnelProviderManager, key: &NSString) -> Option<Id> {
@@ -73,8 +147,26 @@ pub struct TunnelConfiguration {
 }
 
 impl TunnelConfiguration {
-    /// Convert to [`NSDictionary`].
-    fn as_nsdict(&self) -> Retained<NSDictionary<NSString, AnyObject>> {
+    /// The secrets that go into the Keychain instead of the provider configuration.
+    fn secrets(&self) -> TunnelSecrets {
+        TunnelSecrets {
+            private_key: self.private_key.clone(),
+            preshared_keys: self
+                .peers
+                .iter()
+                .filter_map(|peer| {
+                    peer.preshared_key
+                        .as_ref()
+                        .map(|psk| (peer.public_key.to_string(), psk.to_string()))
+                })
+                .collect(),
+        }
+    }
+
+    /// Convert to [`NSDictionary`]. Without `include_secrets` the private key is empty and
+    /// pre-shared keys are left out: the extension reads them from the Keychain item behind
+    /// `passwordReference`.
+    fn as_nsdict(&self, include_secrets: bool) -> Retained<NSDictionary<NSString, AnyObject>> {
         let dict = NSMutableDictionary::new();
 
         if let Some(location_id) = self.location_id {
@@ -92,7 +184,12 @@ impl TunnelConfiguration {
 
         dict.insert(
             ns_string!("privateKey"),
-            NSString::from_str(&self.private_key).as_ref(),
+            NSString::from_str(if include_secrets {
+                &self.private_key
+            } else {
+                ""
+            })
+            .as_ref(),
         );
 
         // IpAddrMask
@@ -124,7 +221,7 @@ impl TunnelConfiguration {
                 NSString::from_str(&peer.public_key.to_string()).as_ref(),
             );
 
-            if let Some(preshared_key) = &peer.preshared_key {
+            if let Some(preshared_key) = peer.preshared_key.as_ref().filter(|_| include_secrets) {
                 peer_dict.insert(
                     ns_string!("preSharedKey"),
                     NSString::from_str(&preshared_key.to_string()).as_ref(),
@@ -217,7 +314,27 @@ impl TunnelConfiguration {
             // valid.
             tunnel_protocol.setServerAddress(Some(&server_address));
 
-            let provider_config = self.as_nsdict();
+            // The private key goes into the Keychain; only a reference to it is stored in the
+            // system's VPN settings. Without a Keychain item, fall back to the old behaviour so
+            // the tunnel still works.
+            let reference = keychain_account(self.location_id, self.tunnel_id)
+                .ok_or_else(|| "neither a location nor a tunnel".to_owned())
+                .and_then(|account| store_secrets_in_keychain(&account, &self.secrets()));
+            let include_secrets = match &reference {
+                Ok(reference) => {
+                    tunnel_protocol.setPasswordReference(Some(&NSData::with_bytes(reference)));
+                    false
+                }
+                Err(err) => {
+                    warn!(
+                        "Could not store the tunnel key in the Keychain ({err}); keeping it in the \
+                         VPN configuration"
+                    );
+                    tunnel_protocol.setPasswordReference(None);
+                    true
+                }
+            };
+            let provider_config = self.as_nsdict(include_secrets);
             tunnel_protocol.setProviderConfiguration(Some(&*provider_config));
 
             provider_manager.setProtocolConfiguration(Some(&tunnel_protocol));

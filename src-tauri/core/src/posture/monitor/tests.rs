@@ -524,10 +524,10 @@ fn digest_detects_enterprise_probe_changes() {
 
 #[tokio::test]
 async fn run_monitor_with_signer_signs_reports() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 
-    use super::super::hwkey::{HwKeySigner, PlatformHwKeyStore, report_message};
+    use super::super::hwkey::{report_message, HwKeySigner, PlatformHwKeyStore};
 
     let dir = tempfile::tempdir().unwrap();
     let signer = Arc::new(PlatformHwKeyStore::open_in(dir.path().to_path_buf()));
@@ -584,7 +584,7 @@ async fn run_monitor_with_signer_signs_reports() {
 async fn cached_collect_separates_custom_checks_and_monitor_applies_challenge_probes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use xguard_client_proto::xguard::client_types::{
-        PostureCustomCheck, PostureCustomCheckKind, PostureCustomCheckResult, PostureCheckOutcome,
+        PostureCheckOutcome, PostureCustomCheck, PostureCustomCheckKind, PostureCustomCheckResult,
     };
 
     let check_a = PostureCustomCheck {
@@ -695,7 +695,11 @@ async fn cached_collect_separates_custom_checks_and_monitor_applies_challenge_pr
     });
     let (server, _) = edge(vec![
         ok(ch),
-        ok(report(PostureReportStatus::Compliant, &"d".repeat(64), Some(next_ch))),
+        ok(report(
+            PostureReportStatus::Compliant,
+            &"d".repeat(64),
+            Some(next_ch),
+        )),
         ok(json!({
             "status": PostureReportStatus::Compliant as i32,
             "failed_checks": [],
@@ -710,12 +714,40 @@ async fn cached_collect_separates_custom_checks_and_monitor_applies_challenge_pr
 
     let seen_probes = Arc::new(ProbeRecordingFacts(StdMutex::new(Vec::new())));
     let (tx, _rx) = watch::channel(PostureMonitorStatus::default());
+    // The service keeps every probe config Core sends as the location's only probe set.
+    type Delivered = Vec<(String, i64, Vec<String>)>;
+    let delivered: Arc<StdMutex<Delivered>> = Arc::default();
+    let sink_record = Arc::clone(&delivered);
+    let sink: super::ProbeSink = Arc::new(move |instance, location, probes| {
+        sink_record.lock().unwrap().push((
+            instance.to_owned(),
+            location,
+            probes.forbidden_processes.clone(),
+        ));
+    });
+    let monitored = target(&server);
+    let (instance, location) = (monitored.instance_id.clone(), monitored.location_id);
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_monitor(target(&server), seen_probes.clone(), tx, CancellationToken::new(), options()),
+        super::run_monitor_with_sink(
+            monitored,
+            seen_probes.clone(),
+            tx,
+            CancellationToken::new(),
+            options(),
+            None,
+            Some(sink),
+        ),
     )
     .await
     .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        [
+            (instance.clone(), location, vec!["frpc".to_owned()]),
+            (instance, location, vec!["ngrok".to_owned()]),
+        ]
+    );
 
     let recorded = seen_probes.0.lock().unwrap();
     assert_eq!(recorded.len(), 2);

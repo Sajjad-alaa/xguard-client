@@ -339,14 +339,27 @@ impl Instance<Id> {
         Ok(!flags.is_empty() && flags.iter().any(|v| *v))
     }
 
-    /// Hard-refuse guard for tunnel operations: returns `Error::TunnelsDisabled`
-    /// when any enrolled instance disables tunnels, `Ok(())` otherwise.
+    /// The instances whose own `disable_tunnels` policy blocks bare WireGuard tunnels, by
+    /// name. Each instance's flag is its own: removing that instance lifts only its policy,
+    /// and the user is told which instance enforces it.
+    pub async fn tunnel_blocking_instances<'e, E>(executor: E) -> Result<Vec<String>, sqlx::Error>
+    where
+        E: SqliteExecutor<'e>,
+    {
+        sqlx::query_scalar("SELECT name FROM instance WHERE disable_tunnels ORDER BY name, id")
+            .fetch_all(executor)
+            .await
+    }
+
+    /// Hard-refuse guard for tunnel operations: returns `Error::TunnelsDisabledBy` naming the
+    /// instances whose policy disables tunnels, `Ok(())` otherwise.
     pub async fn ensure_tunnels_enabled<'e, E>(executor: E) -> Result<(), crate::error::Error>
     where
         E: SqliteExecutor<'e>,
     {
-        if Self::tunnels_disabled(executor).await? {
-            return Err(crate::error::Error::TunnelsDisabled);
+        let blocking = Self::tunnel_blocking_instances(executor).await?;
+        if !blocking.is_empty() {
+            return Err(crate::error::Error::TunnelsDisabledBy(blocking.join(", ")));
         }
         Ok(())
     }
@@ -808,6 +821,28 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
+    async fn test_tunnel_blocking_instances_are_named(pool: SqlitePool) {
+        let mut blocking = new_instance_with_tunnels_disabled(true);
+        blocking.name = "Contractor".into();
+        blocking.uuid = "11111111-1111-1111-1111-111111111111".into();
+        let blocking = blocking.save(&pool).await.unwrap();
+        let mut other = new_instance_with_tunnels_disabled(false);
+        other.name = "Home".into();
+        other.uuid = "22222222-2222-2222-2222-222222222222".into();
+        other.proxy_url = "https://home.example.com".into();
+        other.save(&pool).await.unwrap();
+        assert_eq!(
+            Instance::tunnel_blocking_instances(&pool).await.unwrap(),
+            ["Contractor"]
+        );
+        let err = Instance::ensure_tunnels_enabled(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("Contractor"), "{err}");
+        // Only that instance's policy: removing it lifts the block.
+        blocking.delete(&pool).await.unwrap();
+        assert!(Instance::ensure_tunnels_enabled(&pool).await.is_ok());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
     async fn test_tunnels_disabled_mixed(pool: SqlitePool) {
         new_instance_with_tunnels_disabled(true)
             .save(&pool)
@@ -1187,5 +1222,72 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+}
+
+/// The security-key relying party host the user confirmed at enrollment (see
+/// [`crate::proxy::fido2_rp_host`]).
+pub mod fido2_rp_host {
+    use sqlx::{query, query_scalar, SqliteExecutor};
+
+    use super::Id;
+
+    /// The confirmed host of an instance, if any.
+    pub async fn load<'e, E: SqliteExecutor<'e>>(
+        executor: E,
+        instance_id: Id,
+    ) -> Result<Option<String>, sqlx::Error> {
+        query_scalar("SELECT host FROM instance_fido2_rp_host WHERE instance_id = $1")
+            .bind(instance_id)
+            .fetch_optional(executor)
+            .await
+    }
+
+    /// Records the host the user confirmed for an instance.
+    pub async fn save<'e, E: SqliteExecutor<'e>>(
+        executor: E,
+        instance_id: Id,
+        host: &str,
+    ) -> Result<(), sqlx::Error> {
+        query(
+            "INSERT INTO instance_fido2_rp_host (instance_id, host) VALUES ($1, $2) \
+             ON CONFLICT (instance_id) DO UPDATE SET host = excluded.host",
+        )
+        .bind(instance_id)
+        .bind(crate::proxy::normalize_confirmed_host(host))
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use sqlx::SqlitePool;
+
+        use crate::database::models::instance::Instance;
+
+        #[sqlx::test(migrations = "../migrations")]
+        async fn confirmed_host_round_trips_and_follows_the_instance(pool: SqlitePool) {
+            let instance = Instance::from(crate::proto::client_types::InstanceInfo {
+                id: "3c9a4b8e-8b8e-4d4e-9a3f-1c2d3e4f5a6b".into(),
+                name: "office".into(),
+                url: "https://core.corp.example".into(),
+                proxy_url: "https://vpn.corp.example".into(),
+                ..Default::default()
+            })
+            .save(&pool)
+            .await
+            .unwrap();
+            assert_eq!(super::load(&pool, instance.id).await.unwrap(), None);
+            super::save(&pool, instance.id, "Core.Corp.Example.")
+                .await
+                .unwrap();
+            assert_eq!(
+                super::load(&pool, instance.id).await.unwrap().as_deref(),
+                Some("core.corp.example")
+            );
+            instance.delete(&pool).await.unwrap();
+            assert_eq!(super::load(&pool, instance.id).await.unwrap(), None);
+        }
     }
 }

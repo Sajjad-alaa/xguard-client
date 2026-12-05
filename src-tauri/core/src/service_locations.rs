@@ -6,7 +6,10 @@
 //! service stores them where only it can read them and reconciles running tunnels against them.
 //!
 //! Only locations without MFA and without posture policies qualify: both need a signed-in user.
-//! The polling token is not sent: the service never talks to XGuard itself.
+//! The polling token is sent so the service can fetch the instance's configuration from Edge
+//! itself and accept only the service locations Core configured (for unprivileged callers it
+//! refuses anything else, for example a full tunnel Core did not configure). It is used only for
+//! that poll and never stored.
 
 use std::{
     collections::HashMap,
@@ -20,10 +23,10 @@ use xguard_client_proto::xguard::client::v1::{
 };
 
 use crate::database::models::{
-    Id,
     instance::{ClientTrafficPolicy, Instance},
     location::{Location, LocationMfaMode, ServiceLocationMode},
     wireguard_keys::WireguardKeys,
+    Id,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::{database::DbPool, error::Error};
@@ -89,7 +92,7 @@ pub fn save_request(
         private_key: keys.prvkey.clone(),
         proxy_url: instance.proxy_url.clone(),
         device_pubkey: keys.pubkey.clone(),
-        token: None,
+        token: instance.token.clone().filter(|token| !token.is_empty()),
     }
 }
 
@@ -250,7 +253,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    async fn request_carries_no_polling_token_and_digest_tracks_changes(pool: sqlx::SqlitePool) {
+    async fn request_carries_polling_token_and_digest_tracks_changes(pool: sqlx::SqlitePool) {
         let mut instance = Instance::from(crate::proto::client_types::InstanceInfo {
             id: "2b9a4b8e-8b8e-4d4e-9a3f-1c2d3e4f5a6b".into(),
             name: "office".into(),
@@ -274,7 +277,8 @@ mod tests {
             &ClientTrafficPolicy::None,
         );
         let request = save_request(&instance, &keys, service.clone());
-        assert!(request.token.is_none());
+        // The service polls Edge with it to check the locations against Core's configuration.
+        assert_eq!(request.token.as_deref(), Some("secret-token"));
         assert_eq!(request.instance_id, instance.uuid);
         let mut other = save_request(&instance, &keys, service);
         assert_eq!(digest(&request), digest(&other));

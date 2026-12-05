@@ -1,5 +1,20 @@
 import Foundation
 import NetworkExtension
+import Security
+
+#if os(macOS)
+/// Secrets the app stores in the Keychain (`tunnel_secrets.rs` in the client core); the
+/// provider configuration only carries `passwordReference` to them.
+struct TunnelSecrets: Decodable {
+    let privateKey: String
+    let presharedKeys: [String: String]?
+}
+
+enum TunnelSecretsError: Error {
+    case keychain(OSStatus)
+    case emptyPrivateKey
+}
+#endif
 
 final class TunnelConfiguration: Codable {
     // One or the other.
@@ -40,6 +55,33 @@ final class TunnelConfiguration: Codable {
         case dns
         case dnsSearch
     }
+
+#if os(macOS)
+    /// Fills the private key and pre-shared keys from the Keychain item behind the protocol's
+    /// `passwordReference`.
+    func loadSecrets(persistentReference reference: Data) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecValuePersistentRef as String: reference,
+            kSecReturnData as String: true,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw TunnelSecretsError.keychain(status)
+        }
+        let secrets = try JSONDecoder().decode(TunnelSecrets.self, from: data)
+        guard !secrets.privateKey.isEmpty else {
+            throw TunnelSecretsError.emptyPrivateKey
+        }
+        privateKey = secrets.privateKey
+        for peer in peers {
+            if let psk = secrets.presharedKeys?[peer.publicKey] {
+                peer.preSharedKey = psk
+            }
+        }
+    }
+#endif
 
     func asNetworkSettings() -> NEPacketTunnelNetworkSettings {
         // Keep 127.0.0.1 as remote address for WireGuard.

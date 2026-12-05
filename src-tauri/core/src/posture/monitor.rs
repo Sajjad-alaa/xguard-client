@@ -309,15 +309,37 @@ pub async fn run_monitor(
     run_monitor_with_signer(target, facts, status, cancel, options, None).await;
 }
 
+/// Receives the probe config Core sent with a challenge: instance, Core location id, probes.
+/// The service keeps it as the only probe set it evaluates for that location.
+pub type ProbeSink = Arc<dyn Fn(&str, i64, &PostureProbeConfig) + Send + Sync>;
+
 /// Runs the continuous posture scan loop with an optional hardware key signer.
 pub async fn run_monitor_with_signer(
-    mut target: MonitorTarget,
+    target: MonitorTarget,
     facts: Arc<dyn FactsSource>,
     status: watch::Sender<PostureMonitorStatus>,
     cancel: CancellationToken,
     options: MonitorOptions,
     signer: Option<Arc<dyn HwKeySigner>>,
 ) {
+    run_monitor_with_sink(target, facts, status, cancel, options, signer, None).await;
+}
+
+/// [`run_monitor_with_signer`], also reporting every probe config Core sends to `sink`.
+pub async fn run_monitor_with_sink(
+    mut target: MonitorTarget,
+    facts: Arc<dyn FactsSource>,
+    status: watch::Sender<PostureMonitorStatus>,
+    cancel: CancellationToken,
+    options: MonitorOptions,
+    signer: Option<Arc<dyn HwKeySigner>>,
+    sink: Option<ProbeSink>,
+) {
+    let record = |target: &MonitorTarget| {
+        if let Some(sink) = &sink {
+            sink(&target.instance_id, target.location_id, &target.probes);
+        }
+    };
     let update = |f: &dyn Fn(&mut PostureMonitorStatus)| status.send_modify(|s| f(s));
     let stop = |message: &str| {
         let message = message.to_owned();
@@ -358,6 +380,7 @@ pub async fn run_monitor_with_signer(
         let current = if let Some(current) = challenge.take() {
             if let Some(updated_probes) = current.probes.as_ref() {
                 target.probes = probe_store::sanitize(updated_probes);
+                record(&target);
             }
             current
         } else {
@@ -372,6 +395,7 @@ pub async fn run_monitor_with_signer(
                     sequence = sequence.max(fresh.last_sequence);
                     if let Some(updated_probes) = fresh.probes.as_ref() {
                         target.probes = probe_store::sanitize(updated_probes);
+                        record(&target);
                     }
                     fresh
                 }
@@ -592,6 +616,7 @@ pub struct Monitors {
     facts: Arc<dyn FactsSource>,
     options: MonitorOptions,
     signer: Option<Arc<dyn HwKeySigner>>,
+    sink: Option<ProbeSink>,
 }
 
 impl Default for Monitors {
@@ -608,6 +633,7 @@ impl Monitors {
             facts,
             options,
             signer: None,
+            sink: None,
         }
     }
 
@@ -622,7 +648,15 @@ impl Monitors {
             facts,
             options,
             signer,
+            sink: None,
         }
+    }
+
+    /// Reports the probe configs Core sends with challenges to `sink`.
+    #[must_use]
+    pub fn with_probe_sink(mut self, sink: ProbeSink) -> Self {
+        self.sink = Some(sink);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, i64), Running>> {
@@ -648,13 +682,14 @@ impl Monitors {
             watch::channel(status_now(&target, PostureMonitorState::Starting));
         let cancel = CancellationToken::new();
         let interface_name = target.interface_name.clone();
-        let task = tokio::spawn(run_monitor_with_signer(
+        let task = tokio::spawn(run_monitor_with_sink(
             target,
             Arc::clone(&self.facts),
             status_tx,
             cancel.clone(),
             self.options,
             self.signer.as_ref().map(Arc::clone),
+            self.sink.as_ref().map(Arc::clone),
         ));
         running.insert(
             key,

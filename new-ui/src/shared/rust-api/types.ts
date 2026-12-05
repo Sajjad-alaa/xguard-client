@@ -200,11 +200,19 @@ export const TauriEvent = {
   MfaConfigFido2Touch: 'mfa-config-fido2-touch',
   TunnelsDisabled: 'tunnel-disabled-by-policy',
   TunnelsEnabled: 'tunnel-enabled-by-policy',
+  ServiceLocationsError: 'service-locations-error',
   // The compact view emits this event to the full view.
   RouteConflict: 'route-conflict',
 } as const;
 
 export type TauriEventValue = (typeof TauriEvent)[keyof typeof TauriEvent];
+
+/** Payload for the `service-locations-error` event. Mirrors `ServiceLocationsErrorPayload`
+ * in events.rs. */
+export type ServiceLocationsErrorPayload = {
+  instance: string;
+  message: string;
+};
 
 /** Payload for the `dead-connection-dropped` event. Mirrors `DeadConnDroppedOut` in events.rs. */
 export type DeadConnectionDroppedPayload = {

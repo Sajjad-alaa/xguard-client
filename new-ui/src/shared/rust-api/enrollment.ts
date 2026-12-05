@@ -21,6 +21,8 @@ const updateInstanceRecord = (args: {
 const saveDeviceConfig = (args: {
   privateKey: string;
   response: CreateDeviceResponse;
+  /** Instance host the user confirmed for security keys (it differs from the Edge host). */
+  confirmedRpHost?: string;
 }): Promise<SaveDeviceConfigResponse> => invoke(TauriCommand.SaveDeviceConfig, args);
 
 /** Extract the raw Rust error string from a Tauri command rejection. */
@@ -69,6 +71,7 @@ const isDeviceNotFound = (err: unknown): boolean => {
 export const enrollmentCreateDevice = async (
   sessionId: string,
   name: string,
+  confirmedRpHost?: string,
 ): Promise<{ error?: string }> => {
   try {
     const { publicKey, privateKey } = generateWGKeys();
@@ -76,6 +79,7 @@ export const enrollmentCreateDevice = async (
     await saveDeviceConfig({
       privateKey,
       response: deviceResponse,
+      confirmedRpHost,
     });
     return {};
   } catch (e) {
@@ -109,7 +113,8 @@ export const enrollmentAddInstance = async (
     if (existing) {
       if (urlOrigin(existing.proxy_url) !== submittedOrigin) {
         return {
-          error: 'An instance with this ID is already enrolled under a different server URL.',
+          error:
+            'An instance with this ID is already enrolled under a different server URL.',
           errorKind: 'server',
         };
       }

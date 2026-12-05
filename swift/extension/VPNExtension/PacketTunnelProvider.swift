@@ -31,6 +31,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
 #if os(macOS)
             tunnelConfig = try TunnelConfiguration.from(dictionary: providerConfig)
+            // Current apps keep the keys in the Keychain; older configurations carry them inline.
+            if let reference = protocolConfig.passwordReference {
+                try tunnelConfig.loadSecrets(persistentReference: reference)
+            }
+            guard !tunnelConfig.privateKey.isEmpty else {
+                throw WireGuardTunnelError.invalidTunnelConfiguration
+            }
 #else
             let startData = try TunnelStartData.from(dictionary: providerConfig)
             tunnelConfig = TunnelConfiguration(fromStartData: startData)
