@@ -16,8 +16,9 @@
 /// Access the app requests when it opens the pipe: `FILE_GENERIC_READ | FILE_GENERIC_WRITE`
 /// without `FILE_APPEND_DATA`, which on a pipe means `FILE_CREATE_PIPE_INSTANCE`.
 ///
-/// The service's DACL does not grant that right to interactive users, and Windows refuses an open
-/// that asks for more than is granted. `GENERIC_WRITE` contains it, so it must not be used.
+/// These are exactly the rights the service's DACL grants to interactive users. The app names them
+/// instead of `GENERIC_WRITE` so that it never depends on how Windows maps the generic right to a
+/// right it is not granted.
 pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
 
 /// What Windows reports about the server end of a connected pipe and the installed service.
@@ -212,8 +213,7 @@ mod tests {
         }
     }
 
-    /// Regression (2.4.0): the app asked for `GENERIC_WRITE`, which contains the right to create
-    /// pipe instances, so every open by a non-administrator was refused.
+    /// The app never asks for the right to create pipe instances.
     #[test]
     fn client_access_can_read_and_write_but_not_create_instances() {
         const FILE_GENERIC_READ: u32 = 0x0012_0089;
