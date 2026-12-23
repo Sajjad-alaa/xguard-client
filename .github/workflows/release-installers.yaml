@@ -229,7 +229,10 @@ jobs:
           sudo apt-get install -y -qq rpm2cpio cpio
           mkdir -p check/deb check/rpm
           dpkg-deb -x "out/xguard-client_${{ matrix.deb_arch }}.deb" check/deb
-          rpm2cpio "out/xguard-client.${{ matrix.rpm_arch }}.rpm" | (cd check/rpm && cpio -idm --quiet)
+          # rpm2cpio 4.17 (Ubuntu 22.04) exits with 1 after a complete copy. cpio fails on an
+          # incomplete archive, and the check below fails on a missing file.
+          { rpm2cpio "out/xguard-client.${{ matrix.rpm_arch }}.rpm" || true; } |
+            (cd check/rpm && cpio -idm --quiet)
           for root in check/deb check/rpm; do
             src-tauri/scripts/check-client-manifest.sh "$root/usr/sbin/xguard-service" \
               "$root/usr/bin/xguard-client" "$root/usr/bin/dg"
