@@ -2,9 +2,9 @@ use std::sync::LazyLock;
 
 use hyper_util::rt::TokioIo;
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tonic::transport::channel::{Channel, Endpoint};
@@ -13,24 +13,29 @@ use tonic::transport::Uri;
 use tower::service_fn;
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{LocalFree, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
         Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
-        CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+        CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
     },
     System::{
         Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
-        Threading::{
-            OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+        Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+            QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
+            SC_STATUS_PROCESS_INFO, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+            SERVICE_STATUS_PROCESS,
         },
     },
 };
 
 #[cfg(windows)]
-use super::pipe_server::{verify_pipe_server, PipeServerIdentity};
+use super::pipe_server::{verify_pipe_server, PipeServerIdentity, PIPE_CLIENT_ACCESS};
 use xguard_client_proto::xguard::client::v1::desktop_daemon_service_client::DesktopDaemonServiceClient;
 
 #[cfg(unix)]
@@ -51,6 +56,9 @@ pub fn daemon_socket_path() -> String {
 }
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\xguard_daemon";
+/// Service name from `resources-windows/fragments/service.wxs`.
+#[cfg(windows)]
+const SERVICE_NAME: &str = "XGuardService";
 
 #[cfg(windows)]
 fn verify_pipe_owner(handle: HANDLE) -> std::io::Result<()> {
@@ -99,20 +107,122 @@ fn verify_pipe_owner(handle: HANDLE) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-struct OwnedHandle(HANDLE);
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Opens the service's pipe with exactly the rights its DACL grants to interactive users.
+/// (Tokio's `ClientOptions` can only ask for `GENERIC_WRITE`, see [`PIPE_CLIENT_ACCESS`].)
+#[cfg(windows)]
+fn open_pipe() -> std::io::Result<NamedPipeClient> {
+    let name = wide(PIPE_NAME);
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            PIPE_CLIENT_ACCESS,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            // The server may identify the app but not act as it.
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }
+}
 
 #[cfg(windows)]
-impl Drop for OwnedHandle {
+struct ServiceHandle(SC_HANDLE);
+
+#[cfg(windows)]
+impl Drop for ServiceHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(self.0);
-            }
+        unsafe {
+            CloseServiceHandle(self.0);
         }
     }
 }
 
-/// Reads the pipe server's process id, session, token user and image path.
+/// Reads a string that Windows placed inside `buf` (null-terminated UTF-16).
+#[cfg(windows)]
+fn wide_in_buffer(ptr: *const u16, buf: &[u64]) -> String {
+    let start = buf.as_ptr() as usize;
+    let end = start + std::mem::size_of_val(buf);
+    let addr = ptr as usize;
+    if addr < start || addr >= end {
+        return String::new();
+    }
+    let units = unsafe { std::slice::from_raw_parts(ptr, (end - addr) / 2) };
+    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
+}
+
+/// The running service's process id, account and command line, from the Service Control Manager.
+/// Interactive users may query both by default; opening the SYSTEM process needs elevation.
+#[cfg(windows)]
+fn query_service() -> std::io::Result<(u32, String, String)> {
+    let failed = |what: &str| {
+        let err = std::io::Error::last_os_error();
+        std::io::Error::new(err.kind(), format!("failed to {what}: {err}"))
+    };
+    let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return Err(failed("open the service manager"));
+    }
+    let manager = ServiceHandle(manager);
+    let name = wide(SERVICE_NAME);
+    let service = unsafe {
+        OpenServiceW(
+            manager.0,
+            name.as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+        )
+    };
+    if service.is_null() {
+        return Err(failed("open the XGuard service"));
+    }
+    let service = ServiceHandle(service);
+
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    if unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(failed("query the XGuard service status"));
+    }
+
+    // 8 KiB is the documented maximum of QueryServiceConfigW. u64 storage keeps it aligned.
+    let mut buf = vec![0u64; 1024];
+    if unsafe {
+        QueryServiceConfigW(
+            service.0,
+            buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+            8192,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(failed("query the XGuard service configuration"));
+    }
+    let config = unsafe { &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    Ok((
+        status.dwProcessId,
+        wide_in_buffer(config.lpServiceStartName, &buf),
+        wide_in_buffer(config.lpBinaryPathName, &buf),
+    ))
+}
+
+/// Reads the pipe server's process id and session, and what the installed service is.
 #[cfg(windows)]
 fn query_pipe_server(pipe: HANDLE) -> std::io::Result<PipeServerIdentity> {
     let denied = |msg: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg);
@@ -124,54 +234,13 @@ fn query_pipe_server(pipe: HANDLE) -> std::io::Result<PipeServerIdentity> {
     if unsafe { GetNamedPipeServerSessionId(pipe, &mut session_id) } == 0 {
         return Err(denied("failed to query the named pipe server session"));
     }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() || process == INVALID_HANDLE_VALUE {
-        return Err(denied("failed to open the named pipe server process"));
-    }
-    let process = OwnedHandle(process);
-
-    let mut image = vec![0u16; 1024];
-    let mut len = u32::try_from(image.len()).unwrap_or(1024);
-    if unsafe {
-        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, image.as_mut_ptr(), &mut len)
-    } == 0
-    {
-        return Err(denied("failed to query the named pipe server image"));
-    }
-    image.truncate(len as usize);
-    let image_path = String::from_utf16_lossy(&image);
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
-        return Err(denied("failed to open the named pipe server token"));
-    }
-    let token = OwnedHandle(token);
-    let mut needed = 0u32;
-    unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
-    if needed == 0 || needed > 4096 {
-        return Err(denied("failed to query the named pipe server token"));
-    }
-    // u64 storage keeps TOKEN_USER (pointer-aligned) correctly aligned.
-    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-    if unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    } == 0
-    {
-        return Err(denied("failed to query the named pipe server token"));
-    }
-    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
-    let token_is_local_system = sid_is_well_known(user.User.Sid, WinLocalSystemSid);
+    let (service_pid, service_account, service_command) = query_service()?;
     Ok(PipeServerIdentity {
         pid,
         session_id,
-        token_is_local_system,
-        image_path,
+        service_pid,
+        service_account,
+        service_command,
     })
 }
 
@@ -206,8 +275,8 @@ fn expected_service_image() -> std::io::Result<String> {
         .into_owned())
 }
 
-/// The pipe must be owned by SYSTEM or Administrators and served by the installed service
-/// running as LocalSystem in session 0.
+/// The pipe must be owned by SYSTEM or Administrators and served by the process that Windows runs
+/// for the installed service, as LocalSystem in session 0.
 #[cfg(windows)]
 fn verify_pipe_server_process(pipe: HANDLE) -> std::io::Result<()> {
     verify_pipe_owner(pipe)?;
@@ -247,9 +316,11 @@ fn build_daemon_client() -> DesktopDaemonServiceClient<Channel> {
     {
         channel = endpoint.connect_with_connector_lazy(service_fn(|_| async {
             let client = loop {
-                match ClientOptions::new().open(PIPE_NAME) {
+                match open_pipe() {
                     Ok(client) => break client,
-                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => (),
+                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                     Err(err) => {
                         error!("Problem connecting to named pipe: {err}");
                         return Err(err);

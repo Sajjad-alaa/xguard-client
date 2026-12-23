@@ -51,6 +51,14 @@ mod tests {
         assert_eq!(iu & 0x1, 0x1, "FILE_READ_DATA");
         assert_eq!(iu & 0x2, 0x2, "FILE_WRITE_DATA");
         assert_eq!(iu & 0x0010_0000, 0x0010_0000, "SYNCHRONIZE");
+        // Regression (2.4.0): Windows refuses an open that asks for more than is granted, so
+        // the app must request nothing beyond this mask.
+        let requested = xguard_client_core::connection::pipe_server::PIPE_CLIENT_ACCESS;
+        assert_eq!(
+            requested & !iu,
+            0,
+            "the app requests rights it is not granted"
+        );
         // The old GRGW ACE contained the create-instance bit.
         let old = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
         assert!(allowed_mask(old, "IU").is_none());
