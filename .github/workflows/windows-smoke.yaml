@@ -1,0 +1,58 @@
+# Installs the Windows MSI on a clean GitHub-hosted machine and connects a tunnel as a normal
+# user (src-tauri/scripts/windows-smoke.ps1).
+#
+# "Release installers" calls it for every MSI it builds and publishes only when it passes. To test
+# an MSI that is already on a release:
+#   gh workflow run windows-smoke.yaml -f tag=v2.4.2
+name: Windows smoke test
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit or tag with the test script"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release whose MSI is tested (for example v2.4.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    name: Connect as a normal user
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: src-tauri/scripts
+          persist-credentials: false
+
+      - name: Download the MSI built by this run
+        if: github.event.inputs.tag == ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh run download "${{ github.run_id }}" --name xguard-client-windows-x64 --dir msi
+
+      - name: Download the MSI of the release
+        if: github.event.inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: gh release download "${TAG}" --pattern xguard-client_x64.msi --dir msi
+
+      - name: Install and connect
+        shell: pwsh
+        run: ./src-tauri/scripts/windows-smoke.ps1 -Msi msi/xguard-client_x64.msi

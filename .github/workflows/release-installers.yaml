@@ -8,7 +8,8 @@
 #   xguard-client_universal.dmg                        (macOS, only with an Apple Developer account)
 #
 # Pushing a tag "v*" builds everything, creates the release as a draft, uploads the installers
-# and publishes the release once Linux and Windows succeeded. A tag with a "-" (v2.3.0-rc1) is
+# and publishes the release once Linux and Windows succeeded and the Windows smoke test (install,
+# connect as a normal user) passed. A tag with a "-" (v2.3.0-rc1) is
 # published as a pre-release, which "releases/latest" ignores.
 #
 # Run from the Actions tab (Release installers > Run workflow) or with
@@ -194,7 +195,7 @@ jobs:
       - name: Build the service with the client manifest
         working-directory: src-tauri
         run: |
-          scripts/client-manifest.sh target/release/client-manifest.txt \
+          BUNDLE_TYPES="DEB RPM" scripts/client-manifest.sh target/release/client-manifest.txt \
             target/release/xguard-client target/release/dg
           XGUARD_CLIENT_MANIFEST="$PWD/target/release/client-manifest.txt" \
             cargo build --release -p xguard-client-service --bin xguard-service
@@ -219,6 +220,20 @@ jobs:
           cp "${rpms[0]}" "out/xguard-client.${{ matrix.rpm_arch }}.rpm"
           (cd out && sha256sum * | tee SHA256SUMS-linux-${{ matrix.deb_arch }}.txt)
           dpkg-deb --info "out/xguard-client_${{ matrix.deb_arch }}.deb" | head -20
+
+      # Bundling changes the UI binary; a service that does not know the result refuses every user.
+      - name: Check that the packaged service accepts the packaged client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq rpm2cpio cpio
+          mkdir -p check/deb check/rpm
+          dpkg-deb -x "out/xguard-client_${{ matrix.deb_arch }}.deb" check/deb
+          rpm2cpio "out/xguard-client.${{ matrix.rpm_arch }}.rpm" | (cd check/rpm && cpio -idm --quiet)
+          for root in check/deb check/rpm; do
+            src-tauri/scripts/check-client-manifest.sh "$root/usr/sbin/xguard-service" \
+              "$root/usr/bin/xguard-client" "$root/usr/bin/dg"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -297,7 +312,7 @@ jobs:
         working-directory: src-tauri
         shell: bash
         run: |
-          scripts/client-manifest.sh target/release/client-manifest.txt \
+          BUNDLE_TYPES=MSI scripts/client-manifest.sh target/release/client-manifest.txt \
             target/release/xguard-client.exe
           XGUARD_CLIENT_MANIFEST="$PWD/target/release/client-manifest.txt" \
             cargo build --release -p xguard-client-service --bin xguard-service
@@ -331,6 +346,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release upload "${{ needs.prepare.outputs.tag }}" out/* --clobber
+
+  windows-smoke:
+    name: Windows smoke test
+    needs: [prepare, windows]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/windows-smoke.yaml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
 
   # The macOS client needs a VPN system extension, which macOS only loads when the app is signed
   # with a Developer ID certificate and a provisioning profile from an Apple Developer account
@@ -503,11 +528,13 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [prepare, linux, windows, macos]
-    # Publish once Linux and Windows are uploaded; macOS is optional (skipped without signing).
+    needs: [prepare, linux, windows, windows-smoke, macos]
+    # Publish once Linux and Windows are uploaded and a normal
+    # user can connect on Windows; macOS is optional (skipped without signing).
     if: >-
       always() && needs.prepare.outputs.upload == 'true' &&
       needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.windows-smoke.result == 'success' &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:

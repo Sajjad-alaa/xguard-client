@@ -144,21 +144,32 @@ pub fn sha256_of_file(path: &Path) -> Option<String> {
 }
 
 /// Checks `manifest` against the files found in `dirs`: `None` without a manifest, otherwise
-/// whether every entry matches and the names that are missing or differ.
+/// whether every named file matches and the names that are missing or differ. A name listed more
+/// than once (the UI binary, once per package format) must match one of its entries.
 #[must_use]
 pub fn verify(manifest: &[(String, String)], dirs: &[PathBuf]) -> (Option<bool>, Vec<String>) {
     if manifest.is_empty() {
         return (None, Vec::new());
     }
+    let mut names: Vec<&String> = Vec::new();
+    for (name, _) in manifest {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     let mut mismatched = Vec::new();
-    for (name, expected) in manifest {
+    for name in names {
         let found = dirs
             .iter()
             .map(|dir| dir.join(name))
             .find(|path| path.is_file());
         let ok = found
             .and_then(|path| sha256_file(&path))
-            .is_some_and(|hash| hash == *expected);
+            .is_some_and(|hash| {
+                manifest
+                    .iter()
+                    .any(|(entry, expected)| entry == name && *expected == hash)
+            });
         if !ok {
             mismatched.push(name.clone());
         }
@@ -306,6 +317,34 @@ mod tests {
         );
         // No manifest (development build): unknown.
         assert_eq!(verify(&[], &dirs), (None, Vec::new()));
+    }
+
+    /// The deb and the rpm carry the same UI binary with a different packager marker, so the
+    /// manifest names it twice; either one is genuine and anything else is not.
+    #[test]
+    fn a_file_may_match_any_entry_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |data: &[u8]| hash_reader(data).unwrap();
+        let manifest = parse_manifest(&format!(
+            "{}  xguard-client\n{}  xguard-client\n{}  dg\n",
+            hash(b"ui DEB"),
+            hash(b"ui RPM!"),
+            hash(b"cli binary")
+        ));
+        let dirs = vec![dir.path().to_path_buf()];
+        fs::write(dir.path().join("dg"), b"cli binary").unwrap();
+        for genuine in [b"ui DEB".as_slice(), b"ui RPM!"] {
+            fs::write(dir.path().join("xguard-client"), genuine).unwrap();
+            assert_eq!(verify(&manifest, &dirs), (Some(true), Vec::new()));
+        }
+        // Not a listed hash, or the hash of another file name.
+        for other in [b"ui tampered".as_slice(), b"cli binary"] {
+            fs::write(dir.path().join("xguard-client"), other).unwrap();
+            assert_eq!(
+                verify(&manifest, &dirs),
+                (Some(false), vec!["xguard-client".to_string()])
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
