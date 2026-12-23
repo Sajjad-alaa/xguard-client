@@ -4,6 +4,8 @@
 # "Release installers" calls it for every MSI it builds and publishes only when it passes. To test
 # an MSI that is already on a release:
 #   gh workflow run windows-smoke.yaml -f tag=v2.4.2
+# or the MSI of a "Release installers" run, which works before the release is published:
+#   gh workflow run windows-smoke.yaml -f run_id=1234567890
 name: Windows smoke test
 
 on:
@@ -16,8 +18,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release whose MSI is tested (for example v2.4.2)"
-        required: true
+        description: "Published release whose MSI is tested (for example v2.4.2)"
+        required: false
+        type: string
+      run_id:
+        description: "Or: the Release installers run whose MSI is tested"
+        required: false
         type: string
 
 permissions:
@@ -36,22 +42,28 @@ jobs:
           sparse-checkout: src-tauri/scripts
           persist-credentials: false
 
-      - name: Download the MSI built by this run
-        if: github.event.inputs.tag == ''
+      # Use `inputs`, not `github.event.inputs`: when called, the latter holds the caller's inputs.
+      - name: Download the MSI of a build
+        if: inputs.tag == ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh run download "${{ github.run_id }}" --name xguard-client-windows-x64 --dir msi
+          RUN_ID: ${{ inputs.run_id || github.run_id }}
+        run: gh run download "${RUN_ID}" --name xguard-client-windows-x64 --dir msi
 
       - name: Download the MSI of the release
-        if: github.event.inputs.tag != ''
+        if: inputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.inputs.tag }}
+          TAG: ${{ inputs.tag }}
         run: gh release download "${TAG}" --pattern xguard-client_x64.msi --dir msi
+
+      - name: Show which file is tested
+        shell: bash
+        run: sha256sum msi/xguard-client_x64.msi
 
       - name: Install and connect
         shell: pwsh
