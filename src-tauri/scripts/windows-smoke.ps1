@@ -30,9 +30,29 @@ function Show-Logs {
 function Invoke-Client([string[]]$Arguments) {
     $out = Join-Path $work 'out.txt'
     $err = Join-Path $work 'err.txt'
-    $process = Start-Process -FilePath $client -ArgumentList $Arguments -Credential $credential `
-        -LoadUserProfile -WorkingDirectory $work -PassThru `
-        -RedirectStandardOutput $out -RedirectStandardError $err
+    # Start-Process hands over this process's environment, whose profile folders belong to the
+    # administrator; Windows resolves the known folders (AppData) through USERPROFILE.
+    $userHome = "$env:SystemDrive\Users\$user"
+    $profileVars = @{
+        USERNAME = $user; USERPROFILE = $userHome; HOMEPATH = "\Users\$user"
+        APPDATA = "$userHome\AppData\Roaming"; LOCALAPPDATA = "$userHome\AppData\Local"
+        TEMP = "$userHome\AppData\Local\Temp"; TMP = "$userHome\AppData\Local\Temp"
+    }
+    $saved = @{}
+    foreach ($name in $profileVars.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $profileVars[$name])
+    }
+    try {
+        $process = Start-Process -FilePath $client -ArgumentList $Arguments `
+            -Credential $credential -LoadUserProfile -WorkingDirectory $work -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+    }
+    finally {
+        foreach ($name in $saved.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+    }
     if (-not $process.WaitForExit(90000)) {
         $process.Kill()
         throw "xguard-client $Arguments did not finish in 90 seconds"
