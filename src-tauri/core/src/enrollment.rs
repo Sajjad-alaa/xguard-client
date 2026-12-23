@@ -17,8 +17,7 @@ use xguard_client_proto::xguard::client_types::{
 
 use crate::{
     proxy::{
-        construct_platform_header, join_proxy_endpoint, read_error_message,
-        same_registrable_domain, validate_proxy_url,
+        construct_platform_header, join_proxy_endpoint, read_error_message, validate_proxy_url,
     },
     version::{CLIENT_PLATFORM_HEADER, CLIENT_VERSION_HEADER, PKG_VERSION},
 };
@@ -93,9 +92,12 @@ async fn enrollment_post(
     check_enrollment_response(response).await
 }
 
-/// Verifies that the server-reported instance URL belongs to the same registrable domain as the
-/// Edge URL the user enrolled with, and pins `proxy_url` so the server cannot redirect FIDO2 or
-/// API traffic onto a third-party domain.
+/// Checks that the server-reported instance (Core) URL is a trusted HTTPS URL, and pins `proxy_url`
+/// to the Edge URL the user enrolled with, so the server cannot move API traffic to another host.
+///
+/// Core and Edge may use unrelated domains: the client only talks to Edge. The instance host
+/// matters only as the FIDO2 relying party, and [`crate::proxy::fido2_rp_host`] refuses a host
+/// that differs from Edge unless the user confirmed it at enrollment.
 fn validate_and_pin_instance(
     proxy_url: &Url,
     instance: &mut xguard_client_proto::xguard::client_types::InstanceInfo,
@@ -106,15 +108,9 @@ fn validate_and_pin_instance(
             instance.url
         ),
     })?;
-    if validate_proxy_url(&server_url).is_err() || !same_registrable_domain(proxy_url, &server_url)
-    {
-        return Err(EnrollmentError::Other {
-            message: format!(
-                "Refusing instance URL '{}' on a different domain than '{}'",
-                instance.url, proxy_url
-            ),
-        });
-    }
+    validate_proxy_url(&server_url).map_err(|reason| EnrollmentError::Other {
+        message: format!("Refusing unsafe instance URL '{}': {reason}", instance.url),
+    })?;
     instance.proxy_url = proxy_url.to_string();
     Ok(())
 }
@@ -445,16 +441,15 @@ mod tests {
         assert_eq!(response.final_page_content, "Welcome!");
     }
 
-    #[tokio::test]
-    async fn test_start_rejects_cross_domain_instance_url() {
+    async fn start_with_instance_url(
+        instance_url: &str,
+    ) -> (Url, Result<EnrollmentStartResponse, EnrollmentError>) {
         let server = MockServer::start().await;
-        let response_body = full_start_json("https://idp.victim.com");
-
         Mock::given(method("POST"))
             .and(path("/api/v1/enrollment/start"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(&response_body)
+                    .set_body_json(full_start_json(instance_url))
                     .insert_header(
                         "Set-Cookie",
                         "xguard_proxy=test-session-cookie; Path=/api/v1/enrollment",
@@ -462,12 +457,49 @@ mod tests {
             )
             .mount(&server)
             .await;
-
         let url = mock_url(&server);
-        let err = enrollment_start(url, "valid-token".into())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, EnrollmentError::Other { .. }));
+        let result = enrollment_start(url.clone(), "valid-token".into()).await;
+        (url, result.map(|(_, response)| response))
+    }
+
+    /// Regression (2.4.0): Core on another domain than Edge (`xguard-internal.local` and
+    /// `xguard.local`) was refused. It must enroll, with API traffic pinned to Edge and the Core
+    /// host unusable for security keys until the user confirms it.
+    #[tokio::test]
+    async fn test_start_accepts_core_on_another_domain() {
+        for core in [
+            "https://xguard-internal.local/",
+            "https://core.other.example/",
+        ] {
+            let (edge, result) = start_with_instance_url(core).await;
+            let instance = result.unwrap().instance.expect("instance must be present");
+            assert_eq!(instance.url, core);
+            assert_eq!(instance.proxy_url, edge.as_str());
+
+            let core = Url::parse(core).unwrap();
+            let edge = Url::parse("https://xguard.local/").unwrap();
+            assert!(crate::proxy::fido2_rp_host(&core, &edge, None).is_err());
+            assert_eq!(
+                crate::proxy::fido2_host_to_confirm(&core, &edge).as_deref(),
+                core.host_str()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_start_rejects_unsafe_instance_url() {
+        for core in [
+            "http://core.corp.example/",
+            "https://user:pass@core.corp.example/",
+            "ftp://core.corp.example/",
+            "not a url",
+        ] {
+            let (_, result) = start_with_instance_url(core).await;
+            assert!(
+                matches!(result, Err(EnrollmentError::Other { .. })),
+                "{core}"
+            );
+        }
     }
 
     #[tokio::test]

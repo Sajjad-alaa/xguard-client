@@ -532,12 +532,6 @@ pub async fn save_device_config(
         .map_err(|reason| Error::InvalidInput(format!("Invalid proxy URL: {reason}")))?;
     xguard_client_core::proxy::validate_proxy_url(&parsed_instance)
         .map_err(|reason| Error::InvalidInput(format!("Invalid instance URL: {reason}")))?;
-    if !xguard_client_core::proxy::same_registrable_domain(&parsed_instance, &parsed_proxy) {
-        return Err(Error::InvalidInput(
-            "Instance URL domain does not match the server URL domain.".into(),
-        )
-        .into());
-    }
     if Instance::has_uuid_or_proxy_collision(&mut *transaction, &instance.uuid, &instance.proxy_url)
         .await?
     {
