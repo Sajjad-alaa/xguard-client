@@ -67,7 +67,7 @@
   "productName": "XGuard",
   "mainBinaryName": "xguard-client",
   "identifier": "local.xguard",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "app": {
     "security": {
       "capabilities": ["main-capability"],
